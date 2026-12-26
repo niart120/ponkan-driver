@@ -1,0 +1,4 @@
+interface:
+  display_name: "Development Journal"
+  short_description: "Record observations and verification logs"
+  default_prompt: "Record a design observation, verification result, or deferred decision in notes/dev-journal.md."

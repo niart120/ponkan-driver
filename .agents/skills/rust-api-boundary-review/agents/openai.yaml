@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust API Boundary Review"
+  short_description: "Review ownership, unsafe, and API boundaries"
+  default_prompt: "Review Rust API boundaries, ownership, unsafe invariants, and error types beyond what clippy checks."
