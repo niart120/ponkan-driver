@@ -19,7 +19,7 @@ ponkan-device = { git = "https://github.com/niart120/ponkan-driver" }
 
 ## 最初の取得
 
-[最小実行例](crates/ponkan-device/examples/capture.rs)を外部プロジェクトの src/main.rs として使えます。このリポジトリでは x64 MSVC 版 Rust と Visual Studio の C++ ビルドツール、Windows SDK を用意し、次のように実行します。DLL を実行ファイルの隣に置く場合は、ビルド後に `target/release/examples/` へ配置してください。
+[最小実行例](crates/ponkan-device/examples/capture.rs)は外部プロジェクトの `src/main.rs` として使えます。リポジトリ内で試す場合は、Windows x64 向けの Rust アプリをビルドできる環境で次のコマンドを実行してください。DLL を実行ファイルの隣に置く場合は、ビルド後に `target/release/examples/` へ配置してください。
 
 ```powershell
 cargo build --release --locked --examples
