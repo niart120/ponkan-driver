@@ -1,46 +1,93 @@
 # Ponkan
 
-Loopy 製 new 3DS XL キャプチャボードから、上下画面とゲーム音を Rust アプリで直接取得します。Windows 11 x64 で FTDI D3XX を使います。
+Loopy 製 new 3DS XL キャプチャボード（`N3DSXL` / `N3DSXL.2`）から、2D の上下画面とステレオ PCM を Rust アプリで直接取得するライブラリです。
+
+再接続、欠落補完、再生周期や遅延の制御、音声の再標本化、配信や仮想入力は対象外です。必要に応じて利用側で実装してください。
 
 ## 導入
 
-[FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) から Windows x64 用の D3XX ドライバー **1.3.0.10 以上**をインストールしてください。デバイスマネージャーで「FTDI FT600 USB 3.0 Bridge Device」などのプロパティを開き、「ドライバー」タブでバージョンを確認します。旧版の 1.3.0.4 では、本体の電源が切れていると初期化が完了しないことがあります。DLL だけの更新では解消しません。
-
-FTDI 製の x64 版 `FTD3XX.dll` は実行ファイルと同じフォルダーか Windows の System32 に置いてください。ドライバーと DLL は同梱していません。ビルドだけなら両方とも不要です。取得時はボードを使う別のアプリを閉じ、3DS 本体の電源を入れてください。
-
-外部プロジェクトの Cargo.toml に次の依存を追加します。
+`Cargo.toml` に `ponkan-device` を追加します。
 
 ```toml
 [dependencies]
 ponkan-device = { git = "https://github.com/niart120/ponkan-driver" }
 ```
 
-機器アクセスには `ponkan-device` だけで足ります。保存した転送の解析や合成だけを行う場合は、依存名を `ponkan-core` に変更します。こちらは OS 非依存の `no_std` クレートで、画像領域の確保に `alloc` を使います。
+USB 転送データの解析や画像合成のみを行う場合は、OS 非依存（`no_std` + `alloc`）の `ponkan-core` を使用してください。利用例は [crates/ponkan-core/README.md](crates/ponkan-core/README.md) にあります。
 
-## 最初の取得
+## 使い方
 
-[最小実行例](crates/ponkan-device/examples/capture.rs)は外部プロジェクトの `src/main.rs` として使えます。リポジトリ内で試す場合は、Windows x64 向けの Rust アプリをビルドできる環境で次のコマンドを実行してください。DLL を実行ファイルの隣に置く場合は、ビルド後に `target/release/examples/` へ配置してください。
+使用可能な機器を列挙して接続し、`device.read()` でフレームを取得します。
 
-```powershell
-cargo build --release --locked --examples
-cargo run --release --locked --example capture -- 0
+```rust
+use ponkan_device::{Error, enumerate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let devices = enumerate()?;
+    let mut device = devices.first().ok_or("no available board")?.connect()?;
+
+    loop {
+        match device.read() {
+            Ok(frame) => {
+                let top = frame.video.top();       // 400 x 240 RGB8
+                let bottom = frame.video.bottom(); // 320 x 240 RGB8
+                println!(
+                    "{} (100ns): top {}B, bottom {}B, {} stereo pairs",
+                    frame.captured_at_100ns,
+                    top.len(),
+                    bottom.len(),
+                    frame.pcm.len(),
+                );
+                break;
+            }
+            Err(Error::Packet(_) | Error::WaitTimeout) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    device.disconnect();
+    Ok(())
+}
 ```
 
-例は使用可能な機器を列挙し、引数で指定した一覧の位置を開きます。先頭は 0 です。起動直後の短い転送は最大 3 回まで報告して読み直します。機器を固定する場合は `enumerate()?` の結果から `info.serial().to_bytes()` で選び、`info.connect()?` を呼んでください。
+- **機器の指定**: 特定のボードに固定する場合は、`DeviceInfo::serial()` で対象を選んでから接続してください。
+- **フレームの保持**: `Frame` は `Device` 内部のバッファを参照します。次の `read()` をまたいで保持するデータはコピーしてください。
+- **エラー処理**: `Error::Packet` と `Error::WaitTimeout` は接続を保ったまま次の `read()` を続けられます。それ以外のエラーでは取得が終了するため、必要に応じて再接続してください。
+- **終了処理**: `Device` を破棄するか `disconnect()` を実行すると、取得を停止して USB 接続を解放します。
 
-`device.read()?` で得たフレームの `video.top()` と `video.bottom()` は 400 × 240 と 320 × 240 の RGB8、`pcm` は左右順の `[i16; 2]` のスライスです。公称レートは `ponkan_device::AUDIO_RATE` の分子と分母で取得できます。`captured_at_100ns` は USB 読み取り直後の時刻です。同じ PC の処理時刻を `ponkan_device::clock_100ns()` で採ると差を計算できます。
+映像・音声の形式、上下画面の合成、時刻やエラーの仕様は [取得の設計](docs/capture.md) を、各 API の詳細は rustdoc（`cargo doc --no-deps --open`）を参照してください。
 
-フレームは次の読み取りまで借用します。終了時は `device.disconnect()` を呼ぶか、スコープを抜けてください。エラー後の再接続はアプリ側で行います。
+## 実行環境
 
-## 継続取得の確認
+`ponkan-device` で実機から取得するには、Windows 11 x64 環境で次の準備が必要です。ドライバーと DLL は実行時に読み込むため、ビルド時には不要です（本リポジトリには同梱していません）。
+
+- **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
+- **`FTD3XX.dll`（x64 版）**: 実行ファイルと同じフォルダー、または Windows の System32 に配置してください。
+- **実機の準備**: ボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
+
+## 実機での動作確認
+
+このリポジトリのサンプルを使って実機との疎通を確認できます。
 
 ```powershell
+cargo run --release --locked --example capture -- 0
 cargo run --release --locked --example check_stream -- 3600
 ```
 
-[継続試験](crates/ponkan-device/examples/check_stream.rs)では先頭の機器を指定回数読み、切断後に同じ機器を開いて 60 回読みます。時刻が逆行しないことを確認し、有効・無効な転送数、黒一色でない画面数、PCM の左右組数とピーク値を表示します。画像や音声は保存しません。
+- [capture](crates/ponkan-device/examples/capture.rs): 使用可能な機器を一覧表示し、指定した番号（先頭は `0`）の機器から 1 フレーム取得します。
+- [check_stream](crates/ponkan-device/examples/check_stream.rs): 先頭の機器で連続取得と再接続を行い、時刻の順序・映像・音声の統計を表示します（ファイルへの保存は行いません）。
 
-[要求](docs/requirements.md)・[転送形式、時刻、エラーの扱い](docs/capture.md)・[設計判断](docs/decisions/0006-device-library.md)・[開発と検証](AGENTS.md)
+## 関連文書
+
+- 仕様・設計
+  - [要求](docs/requirements.md)
+  - [取得の設計](docs/capture.md)
+  - [設計判断](docs/decisions/0006-device-library.md)
+- 各クレート
+  - [ponkan-device](crates/ponkan-device/README.md)
+  - [ponkan-core](crates/ponkan-core/README.md)
+- 開発
+  - [開発と検証](AGENTS.md)
 
 ## ライセンス
 
