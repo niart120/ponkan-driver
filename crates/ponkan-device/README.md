@@ -1,30 +1,48 @@
 # ponkan-device
 
-Capture both screens and stereo PCM directly from a Loopy new 3DS XL board on Windows 11 x64. The supported USB product strings are `N3DSXL` and `N3DSXL.2`.
+Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 x64. Reconnection, frame pacing, gap filling, resampling, and streaming are left to the application.
 
-Install the [FTDI D3XX x64 driver](https://ftdichip.com/drivers/d3xx-drivers/) version 1.3.0.10 or later. Check the driver version in Device Manager. Updating only the DLL can leave an older driver that hangs during initialization. Place a trusted x64 `FTD3XX.dll` beside the executable or in System32. Neither the driver nor the DLL is bundled.
+## Usage
 
 ```rust
-use ponkan_device::{enumerate, Error};
+use ponkan_device::{Error, enumerate};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let boards = enumerate()?;
-    let mut device = boards.first().ok_or("no available board")?.connect()?;
-    for _ in 0..4 {
+    let devices = enumerate()?;
+    let mut device = devices.first().ok_or("no available board")?.connect()?;
+
+    loop {
         match device.read() {
             Ok(frame) => {
-                println!("{} RGB bytes, {} RGB bytes, {} stereo pairs",
-                    frame.video.top().len(), frame.video.bottom().len(), frame.pcm.len());
-                return Ok(());
+                let top = frame.video.top();       // 400 x 240 RGB8
+                let bottom = frame.video.bottom(); // 320 x 240 RGB8
+                println!(
+                    "{} (100ns): top {}B, bottom {}B, {} stereo pairs",
+                    frame.captured_at_100ns,
+                    top.len(),
+                    bottom.len(),
+                    frame.pcm.len(),
+                );
+                break;
             }
-            Err(Error::Packet(e)) => eprintln!("{e}"),
+            Err(Error::Packet(_) | Error::WaitTimeout) => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    Err("no complete frame".into())
+
+    device.disconnect();
+    Ok(())
 }
 ```
 
-A frame borrows the device's reusable buffers. Its timestamp is sampled after the USB read and before decoding, in 100 ns units of the host performance counter. Use `clock_100ns()` to correlate other events on the same machine. The application decides how to handle short transfers, timeouts and reconnection.
+A `Frame` references internal buffers owned by `Device` until the next `read()`; copy any data you need to keep. `Error::Packet` and `Error::WaitTimeout` keep the connection open for subsequent reads, while other errors stop the capture worker and require reconnecting. Use `DeviceInfo::serial()` to target a specific board and `clock_100ns()` to correlate timestamps on the same host.
 
-[Full example](https://github.com/niart120/ponkan-driver/blob/main/crates/ponkan-device/examples/capture.rs) · [MIT license](https://github.com/niart120/ponkan-driver/blob/main/LICENSE)
+## Runtime requirements
+
+The D3XX driver and DLL are loaded dynamically at runtime and are not required to build (neither is bundled):
+
+- Install the [FTDI D3XX x64 driver](https://ftdichip.com/drivers/d3xx-drivers/) version 1.3.0.10 or later (check the version in Device Manager).
+- Place an x64 `FTD3XX.dll` beside the executable or in Windows System32.
+- Close other applications using the board and power on the 3DS before capturing.
+
+[Transfer format and design](https://github.com/niart120/ponkan-driver/blob/main/docs/capture.md) · [Full example](https://github.com/niart120/ponkan-driver/blob/main/crates/ponkan-device/examples/capture.rs) · [MIT license](https://github.com/niart120/ponkan-driver/blob/main/LICENSE)
