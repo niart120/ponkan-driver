@@ -12,6 +12,17 @@ const PENDING: Status = 24;
 const INCOMPLETE: Status = 25;
 // Allow the 200 ms driver timeout to complete before forcing a host-side abort.
 const WAIT_MS: u32 = 500;
+// Request whole bulk packets at both High Speed (512) and SuperSpeed (1024).
+// The protocol still accepts at most 16 bytes per configuration response.
+const CONFIG_TRANSFER: usize = 1024;
+
+fn copy_config(packet: &[u8], response: &mut [u8; 16]) -> Result<usize> {
+    response
+        .get_mut(..packet.len())
+        .ok_or(Error::InvalidResponse)?
+        .copy_from_slice(packet);
+    Ok(packet.len())
+}
 
 type EventOp = unsafe extern "system" fn(Handle, *mut OVERLAPPED) -> Status;
 
@@ -28,7 +39,9 @@ impl Device<'_> {
     }
 
     pub(super) fn read_config(&self, buffer: &mut [u8; 16]) -> Result<usize> {
-        self.read_initial(buffer, false)
+        let mut packet = [0; CONFIG_TRANSFER];
+        let n = self.read_initial(&mut packet, false)?;
+        copy_config(&packet[..n], buffer)
     }
 
     fn read_initial(&self, buffer: &mut [u8], drain: bool) -> Result<usize> {

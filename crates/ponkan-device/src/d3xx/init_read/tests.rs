@@ -5,6 +5,24 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent},
 };
 
+#[test]
+fn config_accepts_short_responses_but_never_truncates_a_long_transfer() {
+    let packet = [0x5a; CONFIG_TRANSFER];
+    for n in [4, 6, 8, 16] {
+        let mut response = [0; 16];
+        assert_eq!(copy_config(&packet[..n], &mut response).unwrap(), n);
+        assert_eq!(response[..n], packet[..n]);
+    }
+    for n in [17, 512, 1024] {
+        let mut response = [0; 16];
+        assert!(matches!(
+            copy_config(&packet[..n], &mut response),
+            Err(Error::InvalidResponse)
+        ));
+        assert_eq!(response, [0; 16]);
+    }
+}
+
 #[derive(Default)]
 struct Fake {
     submit: Status,
