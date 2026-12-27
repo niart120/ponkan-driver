@@ -194,29 +194,19 @@ impl Api {
         if !self.list()?.iter().any(|item| item.matches(candidate)) {
             return Err(Error::Disconnected);
         }
-        {
-            let first = self.open_checked(candidate)?;
-            first.timeout(INPUT, 200)?;
-            first.timeout(OUTPUT, 200)?;
-            first.write(SPI_ON)?;
-            let start = std::time::Instant::now();
-            // The drain may time out if the old stream was already empty.
-            match first.read_with(self.read, &mut vec![0; 0x100000]) {
-                Ok(_) | Err(Error::Timeout(_)) => {}
-                Err(e) => return Err(e),
-            }
-            std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
-        }
-        // D3XX requires closing the initial drain handle before starting the stream.
         let mut device = self.open_checked(candidate)?;
         device.timeout(INPUT, 200)?;
         device.timeout(OUTPUT, 200)?;
-        device.abort_input()?;
+        device.write(SPI_ON)?;
+        let start = std::time::Instant::now();
+        let drain = device.read_with(self.read, &mut vec![0; 0x100000]);
+        finish_drain(drain, || device.abort(INPUT))?;
+        std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
         device.write(SPI_ON)?;
         device.write(&[0x80, 0x01, 0xab, 0x00])?;
         device.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
         let mut config = [0; 16];
-        if device.read_with(self.read, &mut config)? == 0 {
+        if device.read_config(&mut config)? == 0 {
             return Err(Error::InvalidResponse);
         }
         device.write(&[0x80, 0x01, 0xab, 0])?;
@@ -228,7 +218,7 @@ impl Api {
         device.write(SPI_OFF)?;
         device.write(SPI_ON)?;
         device.write(&[0x98, 0x05, 0x9f, 0])?;
-        let length = device.read_with(self.read, &mut config)?;
+        let length = device.read_config(&mut config)?;
         device.write(SPI_OFF)?;
         if length < 4 {
             return Err(Error::InvalidResponse);
@@ -245,7 +235,7 @@ impl Api {
 
         device.set_stream()?;
         device.configured = true;
-        device.abort_input()?;
+        device.abort(INPUT)?;
         device.set_stream()?;
         device.timeout(INPUT, 200)?;
         Ok(device)
@@ -296,10 +286,10 @@ impl Device<'_> {
         )
     }
 
-    fn abort_input(&self) -> Result<()> {
-        // SAFETY: Only the owner thread accesses this live handle and its bulk input endpoint.
+    fn abort(&self, pipe: u8) -> Result<()> {
+        // SAFETY: Only the owner thread accesses this live handle and its bulk endpoints.
         status(
-            unsafe { (self.api.abort)(self.handle, INPUT) },
+            unsafe { (self.api.abort)(self.handle, pipe) },
             "FT_AbortPipe",
         )
     }
@@ -326,11 +316,13 @@ impl Device<'_> {
                 ptr::null_mut(),
             )
         };
-        status(result, "FT_WritePipe")?;
-        if written as usize != data.len() {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(())
+        finish_write(result, written, data.len(), || self.abort(OUTPUT))
+    }
+
+    fn read_config(&self, config: &mut [u8]) -> Result<usize> {
+        self.read_with(self.api.read, config).inspect_err(|_| {
+            let _ = self.abort(INPUT);
+        })
     }
 
     fn read_with(&self, read: PipeIo, buffer: &mut [u8]) -> Result<usize> {
@@ -363,12 +355,43 @@ impl Device<'_> {
 impl Drop for Device<'_> {
     fn drop(&mut self) {
         if self.configured {
-            let _ = self.abort_input();
+            let _ = self.abort(INPUT);
         }
         // SAFETY: This Device owns exactly one successful FT_Create. All pipe calls were
         // synchronous and have returned. Its borrowed Api outlives this close.
         unsafe { (self.api.close)(self.handle) };
     }
+}
+
+fn finish_drain(read: Result<usize>, abort: impl FnOnce() -> Result<()>) -> Result<()> {
+    match read {
+        Ok(_) => Ok(()),
+        // The old stream can be empty. Reuse the handle only if abort succeeds.
+        Err(Error::Timeout(_)) => abort(),
+        Err(e) => {
+            let _ = abort();
+            Err(e)
+        }
+    }
+}
+
+fn finish_write(
+    code: Status,
+    written: u32,
+    expected: usize,
+    abort: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let result = status(code, "FT_WritePipe").and({
+        if written as usize == expected {
+            Ok(())
+        } else {
+            Err(Error::InvalidResponse)
+        }
+    });
+    // A failed abort must not hide the original command failure.
+    result.inspect_err(|_| {
+        let _ = abort();
+    })
 }
 
 impl StringDescriptor {
@@ -385,6 +408,45 @@ impl StringDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_failure_aborts_once_and_keeps_the_command_error() {
+        let mut aborted = false;
+        let result = finish_write(32, 0, 4, || {
+            aborted = true;
+            Err(Error::Disconnected)
+        });
+        assert!(aborted);
+        assert!(matches!(
+            result,
+            Err(Error::D3xx {
+                function: "FT_WritePipe",
+                code: 32
+            })
+        ));
+        assert!(matches!(
+            finish_write(0, 2, 4, || Ok(())),
+            Err(Error::InvalidResponse)
+        ));
+        assert!(finish_write(0, 4, 4, || panic!("unexpected abort")).is_ok());
+    }
+
+    #[test]
+    fn drain_can_continue_only_after_success_or_recovered_timeout() {
+        assert!(finish_drain(Ok(8), || panic!("unexpected abort")).is_ok());
+        assert!(finish_drain(Err(Error::Timeout("read")), || Ok(())).is_ok());
+        assert!(matches!(
+            finish_drain(Err(Error::Timeout("read")), || Err(Error::Disconnected)),
+            Err(Error::Disconnected)
+        ));
+        let mut aborted = false;
+        let result = finish_drain(Err(Error::Disconnected), || {
+            aborted = true;
+            Err(Error::Timeout("abort"))
+        });
+        assert!(aborted);
+        assert!(matches!(result, Err(Error::Disconnected)));
+    }
 
     #[test]
     fn distinguish_timeout_disconnect_and_ambiguous_io_errors() {
