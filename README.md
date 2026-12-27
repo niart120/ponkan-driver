@@ -6,7 +6,16 @@ Loopy 製 new 3DS XL キャプチャボード（`N3DSXL` / `N3DSXL.2`）から�
 
 ## 導入
 
-`Cargo.toml` に `ponkan-device` を追加します。
+crates.io から導入するには、`Cargo.toml` に次の依存関係を追加します。
+
+```toml
+[dependencies]
+ponkan-device = "0.1"
+```
+
+接続処理の修正は `ponkan-device` 0.1.1 に含まれます。[変更履歴](CHANGELOG.md)で更新内容を、`cargo tree -i ponkan-device` で実際の利用バージョンを確認できます。0.1.0 を使用中の場合は、0.1.1 の公開後に `cargo update -p ponkan-device --precise 0.1.1` で更新できます。
+
+Git から導入する場合は、代わりに次の指定を使います。
 
 ```toml
 [dependencies]
@@ -50,13 +59,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- **機器の指定**: 特定のボードに固定する場合は、`DeviceInfo::serial()` で対象を選んでから接続してください。
-- **フレームの保持**: `Frame` は `Device` 内部のバッファを参照します。次の `read()` をまたいで保持するデータはコピーしてください。
-- **初期化中の一時消失**: 特定の D3XX エラーの後に機器が一覧から消え、同じシリアルの機器を再び識別できた場合、`connect()` は 2 秒以内に一度だけ再試行します。[再試行の条件](docs/decisions/0008-initialization-recovery.md)を参照してください。
-- **接続時のタイムアウト**: `connect()` は取得スレッドの起動後、準備完了を最長 4 秒待ちます。`Error::Timeout("connect")` の後も USB の後始末が続く場合があります。その間、同じ機器への接続は `Error::Disconnected` になります。ドライバーが応答しないままの場合は、利用アプリの再起動が必要になることがあります。
-- **取得開始時**　最初の正常な転送までに届く 1～518,399 バイトの断片は、接続ごとに最大 2 件までライブラリが読み捨てます。
-- **エラー処理**　`Error::Packet` と `Error::WaitTimeout` は接続を保ったまま次の `read()` を続けられます。それ以外のエラーでは取得が終了するため、必要に応じて再接続してください。
-- **終了処理**: `Device` を破棄するか `disconnect()` を実行すると、取得を停止して USB 接続を解放します。
+特定のボードを使う場合は、`DeviceInfo::serial()` で対象を選んでから接続してください。`Frame` は `Device` 内部のバッファを参照します。次の `read()` をまたいで保持するデータはコピーしてください。
+
+### 接続とエラー処理
+
+| 状況 | ライブラリの動作と利用側の対応 |
+|---|---|
+| 初期化中の一時消失 | 特定の D3XX エラー後に対象が消失し、同じ機器を再び一意に識別できた場合に限り、後始末から 2 秒以内に一度だけ再試行を開始します。[再試行の条件](docs/decisions/0008-initialization-recovery.md)を参照してください。 |
+| 接続のタイムアウト | `connect()` は取得スレッド起動後、再試行を含めて最長 4 秒間、準備完了を待ちます。`Error::Timeout("connect")` 後の後始末中は、同じ機器への接続が `Error::Disconnected` になります。ドライバーが復帰しなければアプリの再起動が必要になる場合があります。 |
+| 取得開始時の断片 | 最初の有効転送までに届く 1～518,399 バイトの転送を、接続ごとに最大 2 件読み捨てます。 |
+| 読み取りエラー | `Error::Packet` と `Error::WaitTimeout` では、接続を保ったまま次の `read()` を呼べます。それ以外のエラーでは必要に応じて再接続してください。 |
+| 取得終了 | `Device` を破棄するか `disconnect()` を実行すると、取得を停止して USB 接続の解放を待ちます。 |
 
 映像・音声の形式、上下画面の合成、時刻やエラーの仕様は [取得の設計](docs/capture.md) を、各 API の詳細は rustdoc（`cargo doc --no-deps --open`）を参照してください。
 
@@ -65,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `ponkan-device` で実機から取得するには、Windows 11 x64 環境で次の準備が必要です。ドライバーと DLL は実行時に読み込むため、ビルド時には不要です（本リポジトリには同梱していません）。
 
 - **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
-- **`FTD3XX.dll`（x64 版）**: 実行ファイルと同じフォルダー、または Windows の System32 に配置してください。[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` を使います。
+- **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。0.1.1 では同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。DLL 1.3.0.10 で実機確認しています。
 - **実機の準備**: ボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
 
 ## 実機での動作確認
