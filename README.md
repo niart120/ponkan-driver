@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `ponkan-device` で実機から取得するには、Windows 11 x64 環境で次の準備が必要です。ドライバーと DLL は実行時に読み込むため、ビルド時には不要です（本リポジトリには同梱していません）。
 
 - **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
-- **`FTD3XX.dll`（x64 版）**: 実行ファイルと同じフォルダー、または Windows の System32 に配置してください。
+- **`FTD3XX.dll`（x64 版）**: 実行ファイルと同じフォルダー、または Windows の System32 に配置してください。[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` を使います。
 - **実機の準備**: ボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
 
 ## 実機での動作確認

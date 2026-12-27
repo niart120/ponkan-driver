@@ -6,6 +6,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+mod firmware;
 mod init_read;
 mod recovery;
 use init_read::InitRead;
@@ -73,6 +74,7 @@ pub(super) struct Api {
     close: unsafe extern "system" fn(Handle) -> Status,
     descriptor: unsafe extern "system" fn(Handle, *mut DeviceDescriptor) -> Status,
     string: unsafe extern "system" fn(Handle, u8, *mut StringDescriptor) -> Status,
+    control: firmware::ControlTransfer,
     timeout: unsafe extern "system" fn(Handle, u8, u32) -> Status,
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
     stream: unsafe extern "system" fn(Handle, i32, i32, u8, u32) -> Status,
@@ -119,6 +121,7 @@ impl Api {
                 string: *dll
                     .get(b"FT_GetStringDescriptor\0")
                     .map_err(Error::Library)?,
+                control: *dll.get(b"FT_ControlTransfer\0").map_err(Error::Library)?,
                 timeout: *dll.get(b"FT_SetPipeTimeout\0").map_err(Error::Library)?,
                 abort: *dll.get(b"FT_AbortPipe\0").map_err(Error::Library)?,
                 stream: *dll.get(b"FT_SetStreamPipe\0").map_err(Error::Library)?,
@@ -257,8 +260,7 @@ impl Api {
 
         device.write(SPI_ON)?;
         device.write(&[0x43, 0, 0, 0])?;
-        std::thread::sleep(CONFIG_WAIT);
-        check()?;
+        device.wait_for_firmware(stop)?;
         device.write(SPI_OFF)?;
         device.write(SPI_ON)?;
         device.write(&[0x98, 0x05, 0x9f, 0])?;
@@ -273,8 +275,7 @@ impl Api {
             // cc3dsfs reasserts SPI access after the switch to enable game audio.
             device.write(SPI_ON)?;
             device.write(&[0x42, 0, 0, 0])?;
-            std::thread::sleep(CONFIG_WAIT);
-            check()?;
+            device.wait_for_firmware(stop)?;
             device.write(SPI_ON)?;
             device.write(SPI_OFF)?;
         }

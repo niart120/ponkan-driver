@@ -223,6 +223,11 @@ mod tests {
     fn no_polling_for_other_errors_or_anonymous_and_ambiguous_targets() {
         for error in [
             Error::D3xx {
+                function: "FT_ControlTransfer",
+                code: 32,
+            },
+            Error::Timeout("FT_ControlTransfer"),
+            Error::D3xx {
                 function: "D3XX bulk read",
                 code: 32,
             },
