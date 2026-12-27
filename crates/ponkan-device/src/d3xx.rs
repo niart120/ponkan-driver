@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 mod init_read;
+mod recovery;
 use init_read::InitRead;
+use recovery::Inventory;
 
 use crate::{DeviceInfo, Error, Result};
 use libloading::os::windows::{
@@ -129,11 +131,15 @@ impl Api {
     }
 
     pub(super) fn list(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(self.inventory()?.available)
+    }
+
+    fn inventory(&self) -> Result<Inventory> {
         let mut count = 0;
         // SAFETY: count points to a live writable DWORD and self keeps the module loaded.
         let code = unsafe { (self.count)(&mut count) };
         status(code, "FT_CreateDeviceInfoList")?;
-        let mut found = Vec::new();
+        let mut found = Inventory::default();
         for index in 0..count {
             let (mut flags, mut kind, mut id, mut location) = (0, 0, 0, 0);
             let mut serial = [0; 256];
@@ -156,20 +162,23 @@ impl Api {
             };
             status(code, "FT_GetDeviceInfoDetail")?;
             let name = description.split(|c| *c == 0).next().unwrap_or_default();
+            let serial = std::ffi::CStr::from_bytes_until_nul(&serial)
+                .map_err(|_| Error::InvalidResponse)?
+                .to_owned();
             if flags & 1 == 0
                 && id >> 16 == u32::from(VID)
                 && let Some(product) = PRODUCTS.into_iter().find(|p| p.as_bytes() == name)
             {
-                let serial = std::ffi::CStr::from_bytes_until_nul(&serial)
-                    .map_err(|_| Error::InvalidResponse)?
-                    .to_owned();
-                found.push(DeviceInfo {
+                found.available.push(DeviceInfo {
                     index,
                     serial,
                     id,
                     location,
                     product,
                 });
+            } else if flags & 1 != 0 || !serial.is_empty() {
+                // D3XX may hide the identity of an open device.
+                found.excluded.push(serial);
             }
         }
         Ok(found)
@@ -198,9 +207,17 @@ impl Api {
     }
 
     pub(super) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        if !self.list()?.iter().any(|item| item.matches(candidate)) {
-            return Err(Error::Disconnected);
-        }
+        let initial = self.inventory()?;
+        recovery::connect(
+            candidate,
+            initial,
+            stop,
+            || self.inventory(),
+            || self.initialize(candidate, stop),
+        )
+    }
+
+    fn initialize(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
         let check = || {
             if stop.load(Ordering::Acquire) {
                 Err(Error::Stopped)

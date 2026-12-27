@@ -1,6 +1,6 @@
 # ponkan-device
 
-Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 x64. Reconnection, frame pacing, gap filling, resampling, and streaming are left to the application.
+Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 x64. Reconnection after capture starts, frame pacing, gap filling, resampling, and streaming are left to the application.
 
 ## Usage
 
@@ -36,6 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 A `Frame` references internal buffers owned by `Device` until the next `read()`; copy any data you need to keep. `Error::Packet` and `Error::WaitTimeout` keep the connection open for subsequent reads, while other errors stop the capture worker and require reconnecting. Use `DeviceInfo::serial()` to target a specific board and `clock_100ns()` to correlate timestamps on the same host.
+
+If initialization fails with `FT_WritePipe` status 32 or `FT_Create` status 3, `connect()` retries once only if a uniquely identified board disappears and reappears. The retry must start within two seconds of cleanup. A failed retry preserves the original error.
 
 `connect()` waits up to four seconds for the USB worker to report readiness after it starts. After `Error::Timeout("connect")`, cleanup may still be in progress. Connecting to the same device returns `Error::Disconnected` until the worker finishes. If the driver never returns, restarting the application may be necessary.
 
