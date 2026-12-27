@@ -1,0 +1,410 @@
+//! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
+use super::{AtomicBool, DeviceInfo, Duration, Error, Ordering, Result};
+use std::{ffi::CString, time::Instant};
+
+const WINDOW: Duration = Duration::from_secs(2);
+const INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub(super) available: Vec<DeviceInfo>,
+    // Includes busy entries with a missing serial, and other products sharing a serial.
+    pub(super) excluded: Vec<CString>,
+    pub(super) only_blank_busy: bool,
+    // Unsupported idle devices without a serial still count towards the raw list size.
+    pub(super) has_unrelated: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Presence {
+    BlankBusy,
+    Empty,
+    Missing,
+    Unique,
+    Uncertain,
+}
+
+impl Inventory {
+    fn presence(&self, target: &DeviceInfo) -> Presence {
+        if self.only_blank_busy {
+            return Presence::BlankBusy;
+        }
+        if !self.has_unrelated && self.available.is_empty() && self.excluded.is_empty() {
+            return Presence::Empty;
+        }
+        if target.serial.is_empty()
+            || self
+                .excluded
+                .iter()
+                .any(|s| s.is_empty() || *s == target.serial)
+        {
+            return Presence::Uncertain;
+        }
+        let mut same = self
+            .available
+            .iter()
+            .filter(|item| item.serial == target.serial);
+        match same.next() {
+            None => Presence::Missing,
+            Some(item) if item.matches(target) && same.next().is_none() => Presence::Unique,
+            _ => Presence::Uncertain,
+        }
+    }
+}
+
+pub(super) fn connect<T>(
+    target: &DeviceInfo,
+    initial: Inventory,
+    stop: &AtomicBool,
+    mut scan: impl FnMut() -> Result<Inventory>,
+    mut initialize: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    if !initial.available.iter().any(|item| item.matches(target)) {
+        return Err(Error::Disconnected);
+    }
+    let unique = initial.presence(target) == Presence::Unique;
+    // initialize owns the first handle. Its Drop finishes before the window starts.
+    let first = match initialize() {
+        Err(
+            e @ Error::D3xx {
+                function: "FT_WritePipe",
+                code: 32,
+            }
+            | e @ Error::D3xx {
+                function: "FT_Create",
+                code: 3,
+            },
+        ) if unique => e,
+        result => return result,
+    };
+    let start = Instant::now();
+    let remaining = || {
+        if stop.load(Ordering::Acquire) {
+            Duration::ZERO
+        } else {
+            WINDOW.saturating_sub(start.elapsed())
+        }
+    };
+    if !reappeared(
+        || scan().map(|list| list.presence(target)),
+        remaining,
+        std::thread::sleep,
+    ) || remaining().is_zero()
+    {
+        return Err(first);
+    }
+    initialize().map_err(|_| first)
+}
+
+fn reappeared(
+    mut scan: impl FnMut() -> Result<Presence>,
+    remaining: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let mut previous = None;
+    while !remaining().is_zero() {
+        let state = scan();
+        let left = remaining();
+        if left.is_zero() {
+            return false;
+        }
+        // A single blank busy row can precede removal. It is never proof of
+        // removal: the very next scan must have zero D3XX entries.
+        match (&previous, &state) {
+            (None, Ok(Presence::BlankBusy)) | (_, Ok(Presence::Empty)) => {}
+            (Some(Presence::BlankBusy), _) => return false,
+            (_, Ok(Presence::Unique)) => return previous.is_some(),
+            (_, Ok(Presence::Missing)) => {}
+            _ => return false,
+        }
+        if left <= INTERVAL {
+            return false;
+        }
+        previous = state.ok();
+        sleep(INTERVAL);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn board(serial: &str) -> DeviceInfo {
+        DeviceInfo {
+            index: 1,
+            location: 22,
+            serial: CString::new(serial).unwrap(),
+            product: "N3DSXL.2",
+            id: 0x0403601e,
+        }
+    }
+
+    fn visible() -> Inventory {
+        Inventory {
+            available: vec![board("one")],
+            ..Inventory::default()
+        }
+    }
+
+    fn write_error() -> Error {
+        Error::D3xx {
+            function: "FT_WritePipe",
+            code: 32,
+        }
+    }
+
+    #[test]
+    fn blank_busy_requires_immediate_empty_inventory_before_unique_return() {
+        use Presence::*;
+        let blank = Inventory {
+            excluded: vec![CString::default()],
+            only_blank_busy: true,
+            ..Inventory::default()
+        };
+        assert_eq!(blank.presence(&board("one")), BlankBusy);
+        let unrelated = Inventory {
+            has_unrelated: true,
+            ..Inventory::default()
+        };
+        assert_eq!(unrelated.presence(&board("one")), Missing);
+        let check = |states: Vec<Presence>| {
+            let mut scans = states.into_iter();
+            let mut waits = 0;
+            let retry = reappeared(
+                || Ok(scans.next().unwrap()),
+                || WINDOW,
+                |gap| {
+                    assert_eq!(gap, INTERVAL);
+                    waits += 1;
+                },
+            );
+            assert_eq!(scans.len(), 0);
+            (retry, waits)
+        };
+        assert_eq!(check(vec![BlankBusy, Empty, Unique]), (true, 2));
+        assert_eq!(check(vec![BlankBusy, Unique]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, BlankBusy]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, Missing]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, Uncertain]), (false, 1));
+        assert_eq!(check(vec![Empty, BlankBusy]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, Empty, Uncertain]), (false, 2));
+    }
+
+    #[test]
+    fn both_eligible_errors_retry_once_after_disappearance() {
+        for error in [
+            write_error(),
+            Error::D3xx {
+                function: "FT_Create",
+                code: 3,
+            },
+        ] {
+            let mut returned = visible();
+            returned.available[0].index = 4;
+            returned.available[0].location = 5;
+            let mut scans = [Inventory::default(), returned].into_iter();
+            let mut attempts = [Err(error), Ok(42)].into_iter();
+            let result = connect(
+                &board("one"),
+                visible(),
+                &AtomicBool::new(false),
+                || Ok(scans.next().unwrap()),
+                || attempts.next().unwrap(),
+            );
+            assert_eq!(result.unwrap(), 42);
+            assert_eq!(attempts.len(), 0);
+            assert_eq!(scans.len(), 0);
+        }
+    }
+
+    #[test]
+    fn no_polling_for_other_errors_or_anonymous_and_ambiguous_targets() {
+        for error in [
+            Error::D3xx {
+                function: "FT_ControlTransfer",
+                code: 32,
+            },
+            Error::Timeout("FT_ControlTransfer"),
+            Error::D3xx {
+                function: "D3XX bulk read",
+                code: 32,
+            },
+            Error::D3xx {
+                function: "FT_Create",
+                code: 32,
+            },
+            Error::D3xx {
+                function: "FT_WritePipe",
+                code: 3,
+            },
+            Error::Timeout("FT_ReadPipe"),
+            Error::Disconnected,
+            Error::InvalidResponse,
+        ] {
+            let mut error = Some(error);
+            let result: Result<()> = connect(
+                &board("one"),
+                visible(),
+                &AtomicBool::new(false),
+                || panic!("unexpected scan"),
+                || Err(error.take().unwrap()),
+            );
+            assert!(result.is_err());
+        }
+        for serial in ["", "one"] {
+            let mut initial = Inventory {
+                available: vec![board(serial)],
+                ..Inventory::default()
+            };
+            if !serial.is_empty() {
+                initial.available.push(board(serial));
+            }
+            let result: Result<()> = connect(
+                &board(serial),
+                initial,
+                &AtomicBool::new(false),
+                || panic!("unexpected scan"),
+                || Err(write_error()),
+            );
+            assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+        }
+        let result: Result<()> = connect(
+            &board("one"),
+            Inventory::default(),
+            &AtomicBool::new(false),
+            || panic!("unexpected scan"),
+            || panic!("unexpected open"),
+        );
+        assert!(matches!(result, Err(Error::Disconnected)));
+    }
+
+    #[test]
+    fn no_retry_if_present_busy_ambiguous_or_enumeration_failed() {
+        let mut duplicate = visible();
+        duplicate.available.push(board("one"));
+        let mut changed = visible();
+        changed.available[0].id += 1;
+        let mut other_product = visible();
+        other_product.available[0].product = "N3DSXL";
+        for scan in [
+            Ok(visible()),
+            Ok(duplicate),
+            Ok(changed),
+            Ok(other_product),
+            Ok(Inventory {
+                excluded: vec![CString::new("one").unwrap()],
+                ..Inventory::default()
+            }),
+            Ok(Inventory {
+                excluded: vec![CString::default()],
+                ..Inventory::default()
+            }),
+            Err(Error::Disconnected),
+        ] {
+            let mut scan = Some(scan);
+            let mut error = Some(write_error());
+            let result: Result<()> = connect(
+                &board("one"),
+                visible(),
+                &AtomicBool::new(false),
+                || scan.take().unwrap(),
+                || Err(error.take().unwrap()),
+            );
+            assert!(matches!(
+                result,
+                Err(Error::D3xx {
+                    function: "FT_WritePipe",
+                    code: 32
+                })
+            ));
+            assert!(scan.is_none());
+        }
+    }
+
+    #[test]
+    fn cancellation_while_scanning_prevents_second_open() {
+        let stop = AtomicBool::new(false);
+        let mut first = Some(write_error());
+        let mut scans = 0;
+        let result: Result<()> = connect(
+            &board("one"),
+            visible(),
+            &stop,
+            || {
+                scans += 1;
+                if scans == 1 {
+                    return Ok(Inventory::default());
+                }
+                stop.store(true, Ordering::Release);
+                Ok(visible())
+            },
+            || Err(first.take().unwrap()),
+        );
+        assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+        assert_eq!(scans, 2);
+    }
+
+    #[test]
+    fn second_failure_keeps_first_and_does_not_loop() {
+        let mut scans = [Inventory::default(), visible()].into_iter();
+        let mut errors = [
+            write_error(),
+            Error::D3xx {
+                function: "FT_Create",
+                code: 3,
+            },
+        ]
+        .into_iter();
+        let result: Result<()> = connect(
+            &board("one"),
+            visible(),
+            &AtomicBool::new(false),
+            || Ok(scans.next().unwrap()),
+            || Err(errors.next().unwrap()),
+        );
+        assert_eq!(errors.len(), 0);
+        assert!(matches!(
+            result,
+            Err(Error::D3xx {
+                function: "FT_WritePipe",
+                code: 32
+            })
+        ));
+    }
+
+    #[test]
+    fn fixed_deadline_counts_scan_duration_and_prevents_late_open() {
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut scans = 0;
+        assert!(!reappeared(
+            || {
+                scans += 1;
+                if scans == 1 {
+                    elapsed.set(Duration::from_millis(10));
+                    Ok(Presence::Missing)
+                } else {
+                    assert_eq!(elapsed.get(), Duration::from_millis(60));
+                    elapsed.set(WINDOW);
+                    Ok(Presence::Unique)
+                }
+            },
+            || WINDOW.saturating_sub(elapsed.get()),
+            |gap| elapsed.set(elapsed.get() + gap)
+        ));
+        assert_eq!(scans, 2);
+        elapsed.set(Duration::ZERO);
+        assert!(!reappeared(
+            || Ok(Presence::Missing),
+            || WINDOW.saturating_sub(elapsed.get()),
+            |gap| elapsed.set(elapsed.get() + gap)
+        ));
+        assert_eq!(elapsed.get(), WINDOW - INTERVAL);
+        assert!(!reappeared(
+            || panic!("late scan"),
+            || Duration::ZERO,
+            |_| panic!("late sleep")
+        ));
+    }
+}

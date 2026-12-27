@@ -3,7 +3,9 @@
 #![warn(missing_docs)]
 
 mod d3xx;
-use ponkan_core::protocol::{MAX_STEREO_FRAMES, Packet, TRANSFER_BYTES};
+use ponkan_core::protocol::{
+    MAX_STEREO_FRAMES, MAX_VALID_BYTES, Packet, TRANSFER_BYTES, VIDEO_BYTES,
+};
 pub use ponkan_core::{
     audio::StereoFrame,
     protocol::{AUDIO_RATE, PacketLengthError},
@@ -12,11 +14,12 @@ pub use ponkan_core::{
 use std::{
     ffi::{CStr, CString},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
@@ -29,13 +32,13 @@ pub enum Error {
     /// DLL または必須の関数を読み込めない。
     #[error("FTD3XX.dll: {0}")]
     Library(#[source] libloading::Error),
-    /// 列挙した対象が見つからない、識別情報が変わった、または切断された。
+    /// 対象が見つからない、使用中、識別情報が変わった、または切断された。
     #[error("selected device unavailable")]
     Disconnected,
     /// 転送待ちが 1 秒を超えた。再度読み取りを呼べる。
     #[error("no transfer received within one second")]
     WaitTimeout,
-    /// 指定の D3XX 処理がタイムアウトした。
+    /// D3XX 処理、初期化時の排出、または接続準備の待機がタイムアウトした。
     #[error("{0} timed out")]
     Timeout(&'static str),
     /// 原因を特定できない I/O エラーを含む D3XX の失敗。
@@ -97,18 +100,56 @@ impl DeviceInfo {
 
     /// この機器を開き、初期化の完了を待ってから連続取得を開始する。
     ///
+    /// 初期化中に FT_WritePipe が 32 または FT_Create が 3 を返し、固有のシリアルを
+    /// 持つ機器が一度消えて再出現した場合に限り、2 秒以内に一度だけ再試行する。
+    /// 再試行の失敗時は最初のエラーを返す。準備待ちの期限は延長しない。
+    ///
     /// # Errors
     /// スレッドの起動、DLL の読み込み、対象の再確認、初期化に失敗すると返す。
+    /// ファームウェア選択後の USB 状態照会に失敗すると接続を中止する。
+    /// 応答が 2 バイトでなければ [Error::InvalidResponse] を返す。
+    /// 初期化時に残留データの排出が 750 ms 以内に完了しなければ
+    /// `Timeout("drain")` になる。個別の読み取りは先にタイムアウトすることがある。
+    /// 取得スレッドの起動後、4 秒以内に準備が完了しなければ [Error::Timeout] を返す。
+    /// 後始末が続いている間、同じ機器への接続は [Error::Disconnected] になる。
     pub fn connect(&self) -> Result<Device> {
-        let selected = Self {
-            serial: self.serial.clone(),
-            ..*self
-        };
+        let selected = Reservation::acquire(self)?;
         Device::start(move |pipe| {
+            // Drop the reservation after the device and DLL, even if the caller timed out.
+            let reservation = selected;
             let api = d3xx::Api::load()?;
-            let device = api.connect(&selected)?;
+            let device = api.connect(&reservation.0, &pipe.stop)?;
             pipe.receive(|buf| device.read_transfer(buf))
         })
+    }
+}
+
+// The lock protects identity only. Never hold it across a driver call or join.
+static ACTIVE: Mutex<Vec<Arc<DeviceInfo>>> = Mutex::new(Vec::new());
+
+struct Reservation(Arc<DeviceInfo>);
+
+impl Reservation {
+    fn acquire(info: &DeviceInfo) -> Result<Self> {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.iter().any(|item| item.matches(info)) {
+            return Err(Error::Disconnected);
+        }
+        let selected = Arc::new(DeviceInfo {
+            serial: info.serial.clone(),
+            ..*info
+        });
+        active.push(Arc::clone(&selected));
+        Ok(Self(selected))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|item| !Arc::ptr_eq(item, &self.0));
     }
 }
 
@@ -162,12 +203,25 @@ struct Pipe {
 impl Pipe {
     fn receive(self, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
         self.ready.send(()).map_err(|_| Error::Stopped)?;
+        // Capture can start partway through a frame. Reuse the same buffer until
+        // the first complete transfer or the two-fragment limit (ADR 0014).
+        let mut remaining = 2;
         for mut data in self.free {
-            if self.stop.load(Ordering::Acquire) {
-                break;
-            }
-            let len = read(&mut data)?;
+            let len = loop {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let len = read(&mut data)?;
+                if remaining > 0 && (1..VIDEO_BYTES).contains(&len) {
+                    remaining -= 1;
+                    continue;
+                }
+                break len;
+            };
             let time = clock_100ns();
+            if (VIDEO_BYTES..=MAX_VALID_BYTES).contains(&len) {
+                remaining = 0;
+            }
             if self.completed.send(Transfer { data, len, time }).is_err() {
                 break;
             }
@@ -189,6 +243,13 @@ pub struct Device {
 
 impl Device {
     fn start(run: impl FnOnce(Pipe) -> Result<()> + Send + 'static) -> Result<Self> {
+        Self::start_with_limit(Duration::from_secs(4), run)
+    }
+
+    fn start_with_limit(
+        limit: Duration,
+        run: impl FnOnce(Pipe) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         let (ready, started) = sync_channel(0);
         let (recycle, free) = sync_channel(2);
         let (completed, packets) = sync_channel(2);
@@ -202,6 +263,8 @@ impl Device {
         let worker = thread::Builder::new()
             .name("ponkan-usb".into())
             .spawn(move || {
+                // An early drop of Pipe must not turn a blocked cleanup into a blocking join.
+                let _startup_guard = ready.clone();
                 run(Pipe {
                     stop: stop_worker,
                     ready,
@@ -210,8 +273,16 @@ impl Device {
                 })
             })
             .map_err(Error::Spawn)?;
-        if started.recv().is_err() {
-            return Err(worker_error(worker));
+        match started.recv_timeout(limit) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(worker_error(worker));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Dropping the JoinHandle leaves all USB resources with their owner.
+                stop.store(true, Ordering::Release);
+                return Err(Error::Timeout("connect"));
+            }
         }
         Ok(Self {
             stop,
@@ -224,11 +295,13 @@ impl Device {
         })
     }
 
-    /// 次の転送を待ち、内部の再利用領域に復号する。完了キューを 1 秒待つ。
+    /// 次の転送を待ち、内部の再利用領域に復号する。
+    /// 接続後、最初の有効な転送までに届く 1～518,399 バイトの転送を
+    /// 接続ごとに最大 2 件読み捨てる。完了キューの待機は読み捨てを含めて 1 秒。
     /// [Error::WaitTimeout] の場合は接続を維持したまま再度待てる。
     ///
     /// # Errors
-    /// [Error::Packet] の場合はその転送を捨て、次の呼び出しで継続できる。
+    /// 読み捨ての対象外の転送長異常では [Error::Packet] を返す。次の呼び出しで継続できる。
     /// USB エラーで取得が終了すると完了済みの転送を渡した後に原因を一度返し、
     /// 以降は [Error::Stopped] を返す。
     pub fn read(&mut self) -> Result<Frame<'_>> {

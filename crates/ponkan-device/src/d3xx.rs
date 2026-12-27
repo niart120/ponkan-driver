@@ -1,6 +1,16 @@
-//! FTD3XX.dll の同期 API。ハンドルの所有者と USB の呼び出しは一つの取得スレッドに限る。
+//! FTD3XX.dll の機器アクセス。ハンドルの所有者と USB の呼び出しは一つの取得スレッドに限る。
 
-use std::{ffi::c_void, ptr, time::Duration};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+mod firmware;
+mod init_read;
+mod recovery;
+use init_read::InitRead;
+use recovery::Inventory;
 
 use crate::{DeviceInfo, Error, Result};
 use libloading::os::windows::{
@@ -64,10 +74,11 @@ pub(super) struct Api {
     close: unsafe extern "system" fn(Handle) -> Status,
     descriptor: unsafe extern "system" fn(Handle, *mut DeviceDescriptor) -> Status,
     string: unsafe extern "system" fn(Handle, u8, *mut StringDescriptor) -> Status,
+    control: firmware::ControlTransfer,
     timeout: unsafe extern "system" fn(Handle, u8, u32) -> Status,
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
     stream: unsafe extern "system" fn(Handle, i32, i32, u8, u32) -> Status,
-    read: PipeIo,
+    init_read: InitRead,
     read_ex: PipeIo,
     write: PipeIo,
     _library: Library,
@@ -110,10 +121,11 @@ impl Api {
                 string: *dll
                     .get(b"FT_GetStringDescriptor\0")
                     .map_err(Error::Library)?,
+                control: *dll.get(b"FT_ControlTransfer\0").map_err(Error::Library)?,
                 timeout: *dll.get(b"FT_SetPipeTimeout\0").map_err(Error::Library)?,
                 abort: *dll.get(b"FT_AbortPipe\0").map_err(Error::Library)?,
                 stream: *dll.get(b"FT_SetStreamPipe\0").map_err(Error::Library)?,
-                read: *dll.get(b"FT_ReadPipe\0").map_err(Error::Library)?,
+                init_read: InitRead::load(&dll)?,
                 read_ex: *dll.get(b"FT_ReadPipeEx\0").map_err(Error::Library)?,
                 write: *dll.get(b"FT_WritePipe\0").map_err(Error::Library)?,
                 _library: dll,
@@ -122,11 +134,15 @@ impl Api {
     }
 
     pub(super) fn list(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(self.inventory()?.available)
+    }
+
+    fn inventory(&self) -> Result<Inventory> {
         let mut count = 0;
         // SAFETY: count points to a live writable DWORD and self keeps the module loaded.
         let code = unsafe { (self.count)(&mut count) };
         status(code, "FT_CreateDeviceInfoList")?;
-        let mut found = Vec::new();
+        let mut found = Inventory::default();
         for index in 0..count {
             let (mut flags, mut kind, mut id, mut location) = (0, 0, 0, 0);
             let mut serial = [0; 256];
@@ -149,20 +165,31 @@ impl Api {
             };
             status(code, "FT_GetDeviceInfoDetail")?;
             let name = description.split(|c| *c == 0).next().unwrap_or_default();
+            let serial = std::ffi::CStr::from_bytes_until_nul(&serial)
+                .map_err(|_| Error::InvalidResponse)?
+                .to_owned();
             if flags & 1 == 0
                 && id >> 16 == u32::from(VID)
                 && let Some(product) = PRODUCTS.into_iter().find(|p| p.as_bytes() == name)
             {
-                let serial = std::ffi::CStr::from_bytes_until_nul(&serial)
-                    .map_err(|_| Error::InvalidResponse)?
-                    .to_owned();
-                found.push(DeviceInfo {
+                found.available.push(DeviceInfo {
                     index,
                     serial,
                     id,
                     location,
                     product,
                 });
+            } else if flags & 1 != 0 || !serial.is_empty() {
+                // D3XX may hide the identity of an open device.
+                found.only_blank_busy = count == 1
+                    && flags == 1
+                    && id == 0
+                    && location == 0
+                    && name.is_empty()
+                    && serial.is_empty();
+                found.excluded.push(serial);
+            } else {
+                found.has_unrelated = true;
             }
         }
         Ok(found)
@@ -190,62 +217,74 @@ impl Api {
         Ok(device)
     }
 
-    pub(super) fn connect(&self, candidate: &DeviceInfo) -> Result<Device<'_>> {
-        if !self.list()?.iter().any(|item| item.matches(candidate)) {
-            return Err(Error::Disconnected);
-        }
-        {
-            let first = self.open_checked(candidate)?;
-            first.timeout(INPUT, 200)?;
-            first.timeout(OUTPUT, 200)?;
-            first.write(SPI_ON)?;
-            let start = std::time::Instant::now();
-            // The drain may time out if the old stream was already empty.
-            match first.read_with(self.read, &mut vec![0; 0x100000]) {
-                Ok(_) | Err(Error::Timeout(_)) => {}
-                Err(e) => return Err(e),
+    pub(super) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        let initial = self.inventory()?;
+        recovery::connect(
+            candidate,
+            initial,
+            stop,
+            || self.inventory(),
+            || self.initialize(candidate, stop),
+        )
+    }
+
+    fn initialize(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        let check = || {
+            if stop.load(Ordering::Acquire) {
+                Err(Error::Stopped)
+            } else {
+                Ok(())
             }
-            std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
-        }
-        // D3XX requires closing the initial drain handle before starting the stream.
+        };
+        check()?;
         let mut device = self.open_checked(candidate)?;
         device.timeout(INPUT, 200)?;
         device.timeout(OUTPUT, 200)?;
-        device.abort_input()?;
+        check()?;
+        device.write(SPI_ON)?;
+        let start = std::time::Instant::now();
+        device.drain(stop, start)?;
+        check()?;
+        std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
+        check()?;
         device.write(SPI_ON)?;
         device.write(&[0x80, 0x01, 0xab, 0x00])?;
         device.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
         let mut config = [0; 16];
-        if device.read_with(self.read, &mut config)? == 0 {
+        if device.read_config(&mut config)? == 0 {
             return Err(Error::InvalidResponse);
         }
+        check()?;
         device.write(&[0x80, 0x01, 0xab, 0])?;
         device.write(SPI_OFF)?;
 
         device.write(SPI_ON)?;
         device.write(&[0x43, 0, 0, 0])?;
-        std::thread::sleep(CONFIG_WAIT);
+        device.wait_for_firmware(stop)?;
         device.write(SPI_OFF)?;
         device.write(SPI_ON)?;
         device.write(&[0x98, 0x05, 0x9f, 0])?;
-        let length = device.read_with(self.read, &mut config)?;
+        let length = device.read_config(&mut config)?;
         device.write(SPI_OFF)?;
         if length < 4 {
             return Err(Error::InvalidResponse);
         }
+        check()?;
         if config[3] == 0xc1 {
             // On 3D-capable boards, firmware slot 0 selects the two-screen layout.
             // cc3dsfs reasserts SPI access after the switch to enable game audio.
             device.write(SPI_ON)?;
             device.write(&[0x42, 0, 0, 0])?;
-            std::thread::sleep(CONFIG_WAIT);
+            device.wait_for_firmware(stop)?;
             device.write(SPI_ON)?;
             device.write(SPI_OFF)?;
         }
 
+        check()?;
         device.set_stream()?;
         device.configured = true;
-        device.abort_input()?;
+        device.abort(INPUT)?;
+        check()?;
         device.set_stream()?;
         device.timeout(INPUT, 200)?;
         Ok(device)
@@ -296,10 +335,10 @@ impl Device<'_> {
         )
     }
 
-    fn abort_input(&self) -> Result<()> {
-        // SAFETY: Only the owner thread accesses this live handle and its bulk input endpoint.
+    fn abort(&self, pipe: u8) -> Result<()> {
+        // SAFETY: Only the owner thread accesses this live handle and its bulk endpoints.
         status(
-            unsafe { (self.api.abort)(self.handle, INPUT) },
+            unsafe { (self.api.abort)(self.handle, pipe) },
             "FT_AbortPipe",
         )
     }
@@ -326,20 +365,16 @@ impl Device<'_> {
                 ptr::null_mut(),
             )
         };
-        status(result, "FT_WritePipe")?;
-        if written as usize != data.len() {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(())
+        finish_write(result, written, data.len(), || self.abort(OUTPUT))
     }
 
-    fn read_with(&self, read: PipeIo, buffer: &mut [u8]) -> Result<usize> {
+    pub(super) fn read_transfer(&self, buffer: &mut [u8]) -> Result<usize> {
         let mut received = 0;
         let length = u32::try_from(buffer.len()).map_err(|_| Error::InvalidResponse)?;
         // SAFETY: This synchronous call can write at most length bytes into the exclusive
         // buffer. Its output DWORD and buffer both outlive the call.
         let code = unsafe {
-            read(
+            (self.api.read_ex)(
                 self.handle,
                 INPUT,
                 buffer.as_mut_ptr(),
@@ -354,21 +389,36 @@ impl Device<'_> {
         }
         Ok(received as usize)
     }
-
-    pub(super) fn read_transfer(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.read_with(self.api.read_ex, buffer)
-    }
 }
 
 impl Drop for Device<'_> {
     fn drop(&mut self) {
         if self.configured {
-            let _ = self.abort_input();
+            let _ = self.abort(INPUT);
         }
-        // SAFETY: This Device owns exactly one successful FT_Create. All pipe calls were
-        // synchronous and have returned. Its borrowed Api outlives this close.
+        // SAFETY: This Device owns exactly one successful FT_Create. All transfers have
+        // completed, including aborted initialization reads. Its borrowed Api outlives this close.
         unsafe { (self.api.close)(self.handle) };
     }
+}
+
+fn finish_write(
+    code: Status,
+    written: u32,
+    expected: usize,
+    abort: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let result = status(code, "FT_WritePipe").and({
+        if written as usize == expected {
+            Ok(())
+        } else {
+            Err(Error::InvalidResponse)
+        }
+    });
+    // A failed abort must not hide the original command failure.
+    result.inspect_err(|_| {
+        let _ = abort();
+    })
 }
 
 impl StringDescriptor {
@@ -385,6 +435,28 @@ impl StringDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_failure_aborts_once_and_keeps_the_command_error() {
+        let mut aborted = false;
+        let result = finish_write(32, 0, 4, || {
+            aborted = true;
+            Err(Error::Disconnected)
+        });
+        assert!(aborted);
+        assert!(matches!(
+            result,
+            Err(Error::D3xx {
+                function: "FT_WritePipe",
+                code: 32
+            })
+        ));
+        assert!(matches!(
+            finish_write(0, 2, 4, || Ok(())),
+            Err(Error::InvalidResponse)
+        ));
+        assert!(finish_write(0, 4, 4, || panic!("unexpected abort")).is_ok());
+    }
 
     #[test]
     fn distinguish_timeout_disconnect_and_ambiguous_io_errors() {
