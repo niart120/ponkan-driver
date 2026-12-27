@@ -28,6 +28,8 @@ struct Fake {
     submit: Status,
     completion: Status,
     abort_status: Status,
+    empty: bool,
+    stop_on_submit: Option<std::sync::Arc<AtomicBool>>,
     ready: bool,
     event: Handle,
     calls: Vec<&'static str>,
@@ -35,6 +37,15 @@ struct Fake {
 
 impl Fake {
     fn run(&mut self, drain: bool) -> Result<usize> {
+        let stop = AtomicBool::new(false);
+        let context = Drain {
+            stop: &stop,
+            deadline: Instant::now() + DRAIN_LIMIT,
+        };
+        self.run_with(drain.then_some(&context))
+    }
+
+    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> Result<usize> {
         let api = InitRead {
             init,
             read,
@@ -69,7 +80,10 @@ unsafe extern "system" fn read(
     unsafe {
         let fake = &mut *h.cast::<Fake>();
         fake.calls.push("submit");
-        *count = 4;
+        if let Some(stop) = &fake.stop_on_submit {
+            stop.store(true, Ordering::Release);
+        }
+        *count = if fake.empty { 0 } else { 4 };
         fake.submit
     }
 }
@@ -79,7 +93,7 @@ unsafe extern "system" fn result(h: Handle, _: *mut OVERLAPPED, count: *mut u32,
     unsafe {
         let fake = &mut *h.cast::<Fake>();
         fake.calls.push("result");
-        *count = 8;
+        *count = if fake.empty { 0 } else { 8 };
         fake.completion
     }
 }
@@ -120,6 +134,121 @@ fn immediate_and_pending_reads_release_once() {
     };
     assert_eq!(fake.run(false).unwrap(), 8);
     assert_eq!(fake.calls, ["init", "submit", "result", "release"]);
+}
+
+#[test]
+fn short_data_is_drained_until_empty_and_aborted_once() {
+    let stop = AtomicBool::new(false);
+    let drain = Drain {
+        stop: &stop,
+        deadline: Instant::now() + DRAIN_LIMIT,
+    };
+    let mut lengths = [908, 8190, 0].into_iter();
+    drain.until_empty(|| Ok(lengths.next().unwrap())).unwrap();
+    assert_eq!(lengths.len(), 0);
+    for submit in [0, PENDING] {
+        for abort_status in [0, 32] {
+            let mut fake = Fake {
+                submit,
+                ready: true,
+                empty: true,
+                abort_status,
+                ..Fake::default()
+            };
+            let result = fake.run(true);
+            if abort_status == 0 {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::D3xx {
+                        function: "FT_AbortPipe",
+                        code: 32
+                    })
+                ));
+            }
+            assert!(fake.calls.ends_with(&["release", "abort"]));
+            assert_eq!(
+                fake.calls.iter().filter(|&&call| call == "abort").count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn drain_stops_before_another_read_or_accepting_late_cleanup() {
+    for n in [0, 1] {
+        let stop = AtomicBool::new(false);
+        let drain = Drain {
+            stop: &stop,
+            deadline: Instant::now() + DRAIN_LIMIT,
+        };
+        let result = drain.until_empty(|| {
+            stop.store(true, Ordering::Release);
+            Ok(n)
+        });
+        assert!(matches!(result, Err(Error::Stopped)));
+        assert!(matches!(
+            drain.until_empty(|| unreachable!()),
+            Err(Error::Stopped)
+        ));
+        let stop = AtomicBool::new(false);
+        let drain = Drain {
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_millis(5),
+        };
+        let result = drain.until_empty(|| {
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(n)
+        });
+        assert!(matches!(result, Err(Error::Timeout("drain"))));
+        assert!(matches!(
+            drain.until_empty(|| unreachable!()),
+            Err(Error::Timeout("drain"))
+        ));
+    }
+}
+
+#[test]
+fn drain_does_not_reset_its_deadline_after_progress() {
+    let stop = AtomicBool::new(false);
+    let drain = Drain {
+        stop: &stop,
+        deadline: Instant::now() + Duration::from_millis(20),
+    };
+    let mut reads = 0;
+    let result = drain.until_empty(|| {
+        reads += 1;
+        assert!(reads < 100);
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(8190)
+    });
+    assert!(matches!(result, Err(Error::Timeout("drain"))));
+}
+
+#[test]
+fn pending_drain_is_cancelled_and_reaped_on_stop_or_deadline() {
+    for requested in [true, false] {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut fake = Fake {
+            submit: PENDING,
+            completion: 20,
+            stop_on_submit: requested.then(|| stop.clone()),
+            ..Fake::default()
+        };
+        let drain = Drain {
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_millis(100),
+        };
+        let result = fake.run_with(Some(&drain));
+        if requested {
+            assert!(matches!(result, Err(Error::Stopped)));
+        } else {
+            assert!(matches!(result, Err(Error::Timeout("drain"))));
+        }
+        assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
+    }
 }
 
 #[test]

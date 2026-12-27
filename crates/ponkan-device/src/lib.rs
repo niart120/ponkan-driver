@@ -36,7 +36,7 @@ pub enum Error {
     /// 転送待ちが 1 秒を超えた。再度読み取りを呼べる。
     #[error("no transfer received within one second")]
     WaitTimeout,
-    /// 指定の D3XX 処理または接続開始の待機がタイムアウトした。
+    /// D3XX 処理、初期化時の排出、または接続準備の待機がタイムアウトした。
     #[error("{0} timed out")]
     Timeout(&'static str),
     /// 原因を特定できない I/O エラーを含む D3XX の失敗。
@@ -104,6 +104,8 @@ impl DeviceInfo {
     ///
     /// # Errors
     /// スレッドの起動、DLL の読み込み、対象の再確認、初期化に失敗すると返す。
+    /// 初期化時に残留データの排出が 750 ms 以内に完了しなければ
+    /// `Timeout("drain")` になる。個別の読み取りは先にタイムアウトすることがある。
     /// 取得スレッドの起動後、4 秒以内に準備が完了しなければ [Error::Timeout] を返す。
     /// 後始末が続いている間、同じ機器への接続は [Error::Disconnected] になる。
     pub fn connect(&self) -> Result<Device> {

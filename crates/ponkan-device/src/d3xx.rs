@@ -240,9 +240,10 @@ impl Api {
         check()?;
         device.write(SPI_ON)?;
         let start = std::time::Instant::now();
-        device.drain()?;
+        device.drain(stop, start)?;
         check()?;
         std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
+        check()?;
         device.write(SPI_ON)?;
         device.write(&[0x80, 0x01, 0xab, 0x00])?;
         device.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
@@ -257,6 +258,7 @@ impl Api {
         device.write(SPI_ON)?;
         device.write(&[0x43, 0, 0, 0])?;
         std::thread::sleep(CONFIG_WAIT);
+        check()?;
         device.write(SPI_OFF)?;
         device.write(SPI_ON)?;
         device.write(&[0x98, 0x05, 0x9f, 0])?;
@@ -272,6 +274,7 @@ impl Api {
             device.write(SPI_ON)?;
             device.write(&[0x42, 0, 0, 0])?;
             std::thread::sleep(CONFIG_WAIT);
+            check()?;
             device.write(SPI_ON)?;
             device.write(SPI_OFF)?;
         }
