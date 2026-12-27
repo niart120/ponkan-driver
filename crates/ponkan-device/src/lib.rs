@@ -3,7 +3,9 @@
 #![warn(missing_docs)]
 
 mod d3xx;
-use ponkan_core::protocol::{MAX_STEREO_FRAMES, Packet, TRANSFER_BYTES};
+use ponkan_core::protocol::{
+    MAX_STEREO_FRAMES, MAX_VALID_BYTES, Packet, TRANSFER_BYTES, VIDEO_BYTES,
+};
 pub use ponkan_core::{
     audio::StereoFrame,
     protocol::{AUDIO_RATE, PacketLengthError},
@@ -201,12 +203,25 @@ struct Pipe {
 impl Pipe {
     fn receive(self, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
         self.ready.send(()).map_err(|_| Error::Stopped)?;
+        // Capture can start partway through a frame. Reuse the same buffer until
+        // the first complete transfer or the two-fragment limit (ADR 0014).
+        let mut remaining = 2;
         for mut data in self.free {
-            if self.stop.load(Ordering::Acquire) {
-                break;
-            }
-            let len = read(&mut data)?;
+            let len = loop {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let len = read(&mut data)?;
+                if remaining > 0 && (1..VIDEO_BYTES).contains(&len) {
+                    remaining -= 1;
+                    continue;
+                }
+                break len;
+            };
             let time = clock_100ns();
+            if (VIDEO_BYTES..=MAX_VALID_BYTES).contains(&len) {
+                remaining = 0;
+            }
             if self.completed.send(Transfer { data, len, time }).is_err() {
                 break;
             }
@@ -280,11 +295,13 @@ impl Device {
         })
     }
 
-    /// 次の転送を待ち、内部の再利用領域に復号する。完了キューを 1 秒待つ。
+    /// 次の転送を待ち、内部の再利用領域に復号する。
+    /// 接続後、最初の有効な転送までに届く 1～518,399 バイトの転送を
+    /// 接続ごとに最大 2 件読み捨てる。完了キューの待機は読み捨てを含めて 1 秒。
     /// [Error::WaitTimeout] の場合は接続を維持したまま再度待てる。
     ///
     /// # Errors
-    /// [Error::Packet] の場合はその転送を捨て、次の呼び出しで継続できる。
+    /// 読み捨ての対象外の転送長異常では [Error::Packet] を返す。次の呼び出しで継続できる。
     /// USB エラーで取得が終了すると完了済みの転送を渡した後に原因を一度返し、
     /// 以降は [Error::Stopped] を返す。
     pub fn read(&mut self) -> Result<Frame<'_>> {

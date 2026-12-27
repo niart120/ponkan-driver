@@ -1,5 +1,4 @@
 use super::*;
-use ponkan_core::protocol::VIDEO_BYTES;
 
 #[test]
 fn startup_failure_reaches_caller() {
@@ -12,15 +11,17 @@ fn short_read_then_valid_transfers_then_disconnect() -> Result<()> {
     for mark in [11u8, 22] {
         let before = clock_100ns();
         let mut device = Device::start(move |pipe| {
-            let mut n = 0;
+            let mut n: usize = 0;
             let mut buffers = [0; 2];
             pipe.receive(|data| {
-                let i = n % 2;
-                if n < 2 {
+                let i = n.saturating_sub(1) % 2;
+                if n == 0 || n == 2 {
                     buffers[i] = data.as_ptr() as usize;
                 } else {
-                    assert_ne!(buffers[0], buffers[1]);
                     assert_eq!(buffers[i], data.as_ptr() as usize);
+                }
+                if n >= 2 {
+                    assert_ne!(buffers[0], buffers[1]);
                 }
                 n += 1;
                 match n {
@@ -34,10 +35,6 @@ fn short_read_then_valid_transfers_then_disconnect() -> Result<()> {
                 }
             })
         })?;
-        assert!(matches!(
-            device.read(),
-            Err(Error::Packet(PacketLengthError { actual: 2 }))
-        ));
         let mut prev = before;
         let mut ptrs = None;
         for i in 0..4 {
@@ -70,9 +67,79 @@ fn short_read_then_valid_transfers_then_disconnect() -> Result<()> {
     Ok(())
 }
 
+fn scripted(lengths: &'static [usize]) -> Result<Device> {
+    Device::start(move |pipe| {
+        let mut lengths = lengths.iter().copied();
+        pipe.receive(|_| lengths.next().ok_or(Error::Disconnected))
+    })
+}
+
+#[test]
+fn two_fragments_then_video_reach_the_first_read() -> Result<()> {
+    let mut device = scripted(&[2, VIDEO_BYTES - 1, VIDEO_BYTES])?;
+    assert!(device.read()?.pcm.is_empty());
+    assert!(matches!(device.read(), Err(Error::Disconnected)));
+    Ok(())
+}
+
+#[test]
+fn only_two_initial_fragments_are_skipped() -> Result<()> {
+    let mut device = scripted(&[1, VIDEO_BYTES - 1, 3, 4, VIDEO_BYTES, 5])?;
+    for actual in [3, 4] {
+        assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == actual));
+    }
+    assert!(device.read()?.pcm.is_empty());
+    assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 5));
+    Ok(())
+}
+
+#[test]
+fn first_valid_transfer_ends_skipping_even_at_length_limits() -> Result<()> {
+    for lengths in [&[VIDEO_BYTES, 1][..], &[2, MAX_VALID_BYTES, 1][..]] {
+        let mut device = scripted(lengths)?;
+        device.read()?;
+        assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn other_errors_are_never_swallowed_or_given_a_new_budget() -> Result<()> {
+    let mut device = scripted(&[1, 0, MAX_VALID_BYTES + 1, 2, 3])?;
+    for actual in [0, MAX_VALID_BYTES + 1, 3] {
+        assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == actual));
+    }
+    let mut device = scripted(&[1])?;
+    assert!(matches!(device.read(), Err(Error::Disconnected)));
+    assert!(matches!(device.read(), Err(Error::Stopped)));
+    Ok(())
+}
+
+#[test]
+fn stop_after_fragment_prevents_another_usb_read() -> Result<()> {
+    let (tx, rx) = sync_channel(1);
+    let device = Device::start(move |pipe| {
+        let stop = Arc::clone(&pipe.stop);
+        let mut reads = 0;
+        let result = pipe.receive(|_| {
+            reads += 1;
+            stop.store(true, Ordering::Release);
+            Ok(1)
+        });
+        tx.send(reads).unwrap();
+        result
+    })?;
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    drop(device);
+    Ok(())
+}
+
 #[test]
 fn timeout_is_terminal() -> Result<()> {
-    let mut device = Device::start(|pipe| pipe.receive(|_| Err(Error::Timeout("read"))))?;
+    let mut device = Device::start(|pipe| {
+        let mut reads = [Ok(2), Err(Error::Timeout("read"))].into_iter();
+        pipe.receive(|_| reads.next().unwrap())
+    })?;
     assert!(matches!(device.read(), Err(Error::Timeout("read"))));
     assert!(matches!(device.read(), Err(Error::Stopped)));
     Ok(())
@@ -112,16 +179,22 @@ fn serial_survives_renumbering_but_anonymous_selection_requires_location_and_ind
 
 #[test]
 fn waiting_timeout_does_not_end_the_session() -> Result<()> {
-    let (tx, rx) = sync_channel(1);
+    let (tx, rx) = sync_channel(3);
     let mut device = Device::start(move |pipe| {
+        let mut first = true;
         pipe.receive(|_| {
-            rx.recv().map_err(|_| Error::Stopped)?;
-            Ok(VIDEO_BYTES)
+            if std::mem::take(&mut first) {
+                return Ok(1);
+            }
+            rx.recv().map_err(|_| Error::Stopped)
         })
     })?;
     assert!(matches!(device.read(), Err(Error::WaitTimeout)));
-    tx.send(()).unwrap();
+    tx.send(2).unwrap();
+    tx.send(3).unwrap();
+    tx.send(VIDEO_BYTES).unwrap();
     drop(tx);
+    assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 3));
     assert!(device.read()?.pcm.is_empty());
     Ok(())
 }
