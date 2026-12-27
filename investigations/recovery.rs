@@ -1,4 +1,5 @@
-//! Windows 11 の英語表示の pnputil と FT600 一台で使う。初期化失敗後の再接続は一度だけ。
+//! Windows 11 の英語表示の pnputil と FT600 一台で使う。
+//! --internal では connect 内部の復旧だけを検証し、呼び出し側から再試行しない。
 use ponkan_device::{Device, DeviceInfo, Error, clock_100ns, enumerate};
 use std::{
     process::Command,
@@ -38,7 +39,9 @@ fn started() -> Result<bool> {
         .unwrap_or("")
         .trim();
     println!("{t} pnp end={end} ready={ready} arrival={arrival}");
-    if !pnp(&["/problem", "43"])?.contains("No devices were found") {
+    let problems = pnp(&["/problem", "43"])?;
+    if !problems.contains("No devices were found") {
+        eprintln!("{} {problems}", now());
         return Err("check code 43".into());
     }
     Ok(ready)
@@ -114,8 +117,10 @@ fn recover(
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [serial, count, gap] = args.as_slice() else {
-        return Err("SERIAL COUNT GAP_MS".into());
+    let (serial, count, gap, internal) = match args.as_slice() {
+        [serial, count, gap] => (serial, count, gap, false),
+        [serial, count, gap, flag] if flag == "--internal" => (serial, count, gap, true),
+        _ => return Err("SERIAL COUNT GAP_MS [--internal]".into()),
     };
     let count = count.parse::<usize>()?;
     let gap = Duration::from_millis(gap.parse()?);
@@ -159,6 +164,9 @@ fn main() -> Result<()> {
                     thread::sleep(gap)
                 }
                 progress.store(now(), SeqCst);
+                if missing.load(SeqCst) || stop.load(SeqCst) {
+                    return Err("stop".into());
+                }
                 let list = enumerate()?;
                 let mut candidates = list
                     .iter()
@@ -170,14 +178,22 @@ fn main() -> Result<()> {
                 println!("{} connect {i}", now());
                 match info.connect() {
                     Ok(device) => {
+                        println!("{} connected", now());
                         sample(device)?;
                         if missing.load(SeqCst) {
+                            if internal {
+                                println!("{} stop after PnP change", now());
+                                return Ok(());
+                            }
                             return Err("lost during session".into());
                         }
                     }
                     Err(e) => {
                         let failed = now();
                         println!("{failed} failed {e}");
+                        if internal {
+                            return Err(e.into());
+                        }
                         return match e {
                             Error::D3xx {
                                 function: "FT_WritePipe" | "D3XX bulk read",
@@ -194,6 +210,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         })();
+        // Windows can report descriptor failure after connect has already returned.
+        // Continue passive PnP observation only, with no D3XX calls.
+        if internal && result.is_err() {
+            let end = now() + 5_000_000;
+            while now() < end && !stop.load(SeqCst) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         stop.store(true, SeqCst);
         monitor.join().expect("monitor")?;
         result
