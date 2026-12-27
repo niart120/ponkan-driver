@@ -125,3 +125,54 @@ fn waiting_timeout_does_not_end_the_session() -> Result<()> {
     assert!(device.read()?.pcm.is_empty());
     Ok(())
 }
+
+#[test]
+fn startup_timeout_retains_reservation_until_cleanup_finishes() {
+    let info = DeviceInfo {
+        index: 1,
+        location: 2,
+        id: 0x0403601e,
+        product: "N3DSXL",
+        serial: CString::new("blocked-test").unwrap(),
+    };
+    let reservation = Reservation::acquire(&info).unwrap();
+    let (resume, blocked) = sync_channel(1);
+    let (finished, done) = sync_channel(1);
+    let start = Device::start_with_limit(Duration::from_millis(50), move |pipe| {
+        let stop = Arc::clone(&pipe.stop);
+        drop(pipe);
+        // Model a driver call blocking during destruction, after Pipe went away.
+        let resumed = blocked.recv_timeout(Duration::from_secs(3)).is_ok();
+        drop(reservation);
+        let _ = finished.send((resumed, stop.load(Ordering::Acquire)));
+        Err(Error::Disconnected)
+    });
+    assert!(matches!(start, Err(Error::Timeout("connect"))));
+    assert!(matches!(
+        Reservation::acquire(&info),
+        Err(Error::Disconnected)
+    ));
+    resume.send(()).unwrap();
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(3)).unwrap(),
+        (true, true)
+    );
+    assert!(Reservation::acquire(&info).is_ok());
+}
+
+#[test]
+fn late_start_does_not_capture_after_caller_leaves() {
+    let (resume, wait) = sync_channel(1);
+    let (finished, done) = sync_channel(1);
+    let start = Device::start_with_limit(Duration::from_millis(50), move |pipe| {
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = pipe.receive(|_| panic!("late read"));
+        finished
+            .send(matches!(result, Err(Error::Stopped)))
+            .unwrap();
+        result
+    });
+    assert!(matches!(start, Err(Error::Timeout("connect"))));
+    resume.send(()).unwrap();
+    assert!(done.recv_timeout(Duration::from_secs(3)).unwrap());
+}

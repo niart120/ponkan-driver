@@ -1,6 +1,13 @@
-//! FTD3XX.dll の同期 API。ハンドルの所有者と USB の呼び出しは一つの取得スレッドに限る。
+//! FTD3XX.dll の機器アクセス。ハンドルの所有者と USB の呼び出しは一つの取得スレッドに限る。
 
-use std::{ffi::c_void, ptr, time::Duration};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+mod init_read;
+use init_read::InitRead;
 
 use crate::{DeviceInfo, Error, Result};
 use libloading::os::windows::{
@@ -67,7 +74,7 @@ pub(super) struct Api {
     timeout: unsafe extern "system" fn(Handle, u8, u32) -> Status,
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
     stream: unsafe extern "system" fn(Handle, i32, i32, u8, u32) -> Status,
-    read: PipeIo,
+    init_read: InitRead,
     read_ex: PipeIo,
     write: PipeIo,
     _library: Library,
@@ -113,7 +120,7 @@ impl Api {
                 timeout: *dll.get(b"FT_SetPipeTimeout\0").map_err(Error::Library)?,
                 abort: *dll.get(b"FT_AbortPipe\0").map_err(Error::Library)?,
                 stream: *dll.get(b"FT_SetStreamPipe\0").map_err(Error::Library)?,
-                read: *dll.get(b"FT_ReadPipe\0").map_err(Error::Library)?,
+                init_read: InitRead::load(&dll)?,
                 read_ex: *dll.get(b"FT_ReadPipeEx\0").map_err(Error::Library)?,
                 write: *dll.get(b"FT_WritePipe\0").map_err(Error::Library)?,
                 _library: dll,
@@ -190,17 +197,26 @@ impl Api {
         Ok(device)
     }
 
-    pub(super) fn connect(&self, candidate: &DeviceInfo) -> Result<Device<'_>> {
+    pub(super) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
         if !self.list()?.iter().any(|item| item.matches(candidate)) {
             return Err(Error::Disconnected);
         }
+        let check = || {
+            if stop.load(Ordering::Acquire) {
+                Err(Error::Stopped)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let mut device = self.open_checked(candidate)?;
         device.timeout(INPUT, 200)?;
         device.timeout(OUTPUT, 200)?;
+        check()?;
         device.write(SPI_ON)?;
         let start = std::time::Instant::now();
-        let drain = device.read_with(self.read, &mut vec![0; 0x100000]);
-        finish_drain(drain, || device.abort(INPUT))?;
+        device.drain()?;
+        check()?;
         std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
         device.write(SPI_ON)?;
         device.write(&[0x80, 0x01, 0xab, 0x00])?;
@@ -209,6 +225,7 @@ impl Api {
         if device.read_config(&mut config)? == 0 {
             return Err(Error::InvalidResponse);
         }
+        check()?;
         device.write(&[0x80, 0x01, 0xab, 0])?;
         device.write(SPI_OFF)?;
 
@@ -223,6 +240,7 @@ impl Api {
         if length < 4 {
             return Err(Error::InvalidResponse);
         }
+        check()?;
         if config[3] == 0xc1 {
             // On 3D-capable boards, firmware slot 0 selects the two-screen layout.
             // cc3dsfs reasserts SPI access after the switch to enable game audio.
@@ -233,9 +251,11 @@ impl Api {
             device.write(SPI_OFF)?;
         }
 
+        check()?;
         device.set_stream()?;
         device.configured = true;
         device.abort(INPUT)?;
+        check()?;
         device.set_stream()?;
         device.timeout(INPUT, 200)?;
         Ok(device)
@@ -319,19 +339,13 @@ impl Device<'_> {
         finish_write(result, written, data.len(), || self.abort(OUTPUT))
     }
 
-    fn read_config(&self, config: &mut [u8]) -> Result<usize> {
-        self.read_with(self.api.read, config).inspect_err(|_| {
-            let _ = self.abort(INPUT);
-        })
-    }
-
-    fn read_with(&self, read: PipeIo, buffer: &mut [u8]) -> Result<usize> {
+    pub(super) fn read_transfer(&self, buffer: &mut [u8]) -> Result<usize> {
         let mut received = 0;
         let length = u32::try_from(buffer.len()).map_err(|_| Error::InvalidResponse)?;
         // SAFETY: This synchronous call can write at most length bytes into the exclusive
         // buffer. Its output DWORD and buffer both outlive the call.
         let code = unsafe {
-            read(
+            (self.api.read_ex)(
                 self.handle,
                 INPUT,
                 buffer.as_mut_ptr(),
@@ -346,10 +360,6 @@ impl Device<'_> {
         }
         Ok(received as usize)
     }
-
-    pub(super) fn read_transfer(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.read_with(self.api.read_ex, buffer)
-    }
 }
 
 impl Drop for Device<'_> {
@@ -357,21 +367,9 @@ impl Drop for Device<'_> {
         if self.configured {
             let _ = self.abort(INPUT);
         }
-        // SAFETY: This Device owns exactly one successful FT_Create. All pipe calls were
-        // synchronous and have returned. Its borrowed Api outlives this close.
+        // SAFETY: This Device owns exactly one successful FT_Create. All transfers have
+        // completed, including aborted initialization reads. Its borrowed Api outlives this close.
         unsafe { (self.api.close)(self.handle) };
-    }
-}
-
-fn finish_drain(read: Result<usize>, abort: impl FnOnce() -> Result<()>) -> Result<()> {
-    match read {
-        Ok(_) => Ok(()),
-        // The old stream can be empty. Reuse the handle only if abort succeeds.
-        Err(Error::Timeout(_)) => abort(),
-        Err(e) => {
-            let _ = abort();
-            Err(e)
-        }
     }
 }
 
@@ -429,23 +427,6 @@ mod tests {
             Err(Error::InvalidResponse)
         ));
         assert!(finish_write(0, 4, 4, || panic!("unexpected abort")).is_ok());
-    }
-
-    #[test]
-    fn drain_can_continue_only_after_success_or_recovered_timeout() {
-        assert!(finish_drain(Ok(8), || panic!("unexpected abort")).is_ok());
-        assert!(finish_drain(Err(Error::Timeout("read")), || Ok(())).is_ok());
-        assert!(matches!(
-            finish_drain(Err(Error::Timeout("read")), || Err(Error::Disconnected)),
-            Err(Error::Disconnected)
-        ));
-        let mut aborted = false;
-        let result = finish_drain(Err(Error::Disconnected), || {
-            aborted = true;
-            Err(Error::Timeout("abort"))
-        });
-        assert!(aborted);
-        assert!(matches!(result, Err(Error::Disconnected)));
     }
 
     #[test]
