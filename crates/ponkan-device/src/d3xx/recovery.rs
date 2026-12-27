@@ -1,4 +1,4 @@
-//! ADR 0008: only a disappearance followed by a unique reappearance permits a second open.
+//! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
 use super::{AtomicBool, DeviceInfo, Duration, Error, Ordering, Result};
 use std::{ffi::CString, time::Instant};
 
@@ -10,10 +10,15 @@ pub(super) struct Inventory {
     pub(super) available: Vec<DeviceInfo>,
     // Includes busy entries with a missing serial, and other products sharing a serial.
     pub(super) excluded: Vec<CString>,
+    pub(super) only_blank_busy: bool,
+    // Unsupported idle devices without a serial still count towards the raw list size.
+    pub(super) has_unrelated: bool,
 }
 
 #[derive(Debug, PartialEq)]
 enum Presence {
+    BlankBusy,
+    Empty,
     Missing,
     Unique,
     Uncertain,
@@ -21,6 +26,12 @@ enum Presence {
 
 impl Inventory {
     fn presence(&self, target: &DeviceInfo) -> Presence {
+        if self.only_blank_busy {
+            return Presence::BlankBusy;
+        }
+        if !self.has_unrelated && self.available.is_empty() && self.excluded.is_empty() {
+            return Presence::Empty;
+        }
         if target.serial.is_empty()
             || self
                 .excluded
@@ -90,21 +101,27 @@ fn reappeared(
     remaining: impl Fn() -> Duration,
     mut sleep: impl FnMut(Duration),
 ) -> bool {
-    let mut missing = false;
+    let mut previous = None;
     while !remaining().is_zero() {
         let state = scan();
         let left = remaining();
         if left.is_zero() {
             return false;
         }
-        match state {
-            Ok(Presence::Unique) => return missing,
-            Ok(Presence::Missing) if left > INTERVAL => {
-                missing = true;
-                sleep(INTERVAL);
-            }
+        // A single blank busy row can precede removal. It is never proof of
+        // removal: the very next scan must have zero D3XX entries.
+        match (&previous, &state) {
+            (None, Ok(Presence::BlankBusy)) | (_, Ok(Presence::Empty)) => {}
+            (Some(Presence::BlankBusy), _) => return false,
+            (_, Ok(Presence::Unique)) => return previous.is_some(),
+            (_, Ok(Presence::Missing)) => {}
             _ => return false,
         }
+        if left <= INTERVAL {
+            return false;
+        }
+        previous = state.ok();
+        sleep(INTERVAL);
     }
     false
 }
@@ -136,6 +153,43 @@ mod tests {
             function: "FT_WritePipe",
             code: 32,
         }
+    }
+
+    #[test]
+    fn blank_busy_requires_immediate_empty_inventory_before_unique_return() {
+        use Presence::*;
+        let blank = Inventory {
+            excluded: vec![CString::default()],
+            only_blank_busy: true,
+            ..Inventory::default()
+        };
+        assert_eq!(blank.presence(&board("one")), BlankBusy);
+        let unrelated = Inventory {
+            has_unrelated: true,
+            ..Inventory::default()
+        };
+        assert_eq!(unrelated.presence(&board("one")), Missing);
+        let check = |states: Vec<Presence>| {
+            let mut scans = states.into_iter();
+            let mut waits = 0;
+            let retry = reappeared(
+                || Ok(scans.next().unwrap()),
+                || WINDOW,
+                |gap| {
+                    assert_eq!(gap, INTERVAL);
+                    waits += 1;
+                },
+            );
+            assert_eq!(scans.len(), 0);
+            (retry, waits)
+        };
+        assert_eq!(check(vec![BlankBusy, Empty, Unique]), (true, 2));
+        assert_eq!(check(vec![BlankBusy, Unique]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, BlankBusy]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, Missing]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, Uncertain]), (false, 1));
+        assert_eq!(check(vec![Empty, BlankBusy]), (false, 1));
+        assert_eq!(check(vec![BlankBusy, Empty, Uncertain]), (false, 2));
     }
 
     #[test]

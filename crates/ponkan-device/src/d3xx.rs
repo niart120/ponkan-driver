@@ -178,7 +178,15 @@ impl Api {
                 });
             } else if flags & 1 != 0 || !serial.is_empty() {
                 // D3XX may hide the identity of an open device.
+                found.only_blank_busy = count == 1
+                    && flags == 1
+                    && id == 0
+                    && location == 0
+                    && name.is_empty()
+                    && serial.is_empty();
                 found.excluded.push(serial);
+            } else {
+                found.has_unrelated = true;
             }
         }
         Ok(found)
