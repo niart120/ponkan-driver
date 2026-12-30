@@ -5,7 +5,10 @@ use std::{
     ffi::c_void,
     mem::offset_of,
     ptr,
-    sync::atomic::AtomicBool,
+    sync::{
+        Arc, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,13 +52,13 @@ fn real_library_without_board() -> Result<()> {
     println!("FT_GetLibraryVersion = 0x{version:08x}");
     assert!(crate::enumerate()?.is_empty());
     let _lock = lock_open_close();
-    api.io.configure()?;
+    api.handles.configure()?;
     let mut cfg = TransferConfig {
         size: size_of::<TransferConfig>() as u16,
         ..Default::default()
     };
     // SAFETY: same FIFO, a live module and a writable, sized FT_TRANSFER_CONF.
-    let code = unsafe { (api.io.get)(&mut cfg, 0) };
+    let code = unsafe { (api.handles.get)(&mut cfg, 0) };
     status(code, "FT_GetTransferParams")?;
     assert_eq!(cfg.stop_on_underrun, 1);
     Ok(())
@@ -64,6 +67,7 @@ fn real_library_without_board() -> Result<()> {
 #[derive(Default)]
 struct Fake {
     calls: Vec<&'static str>,
+    stop_on_set: Option<Arc<AtomicBool>>,
     enabled: bool,
     get_error: Status,
     set_error: Status,
@@ -83,8 +87,16 @@ fn record(call: &'static str) {
     FAKE.with_borrow_mut(|f| f.calls.push(call));
 }
 
+// Probe without blocking or panicking inside an FFI callback.
+fn record_locked(call: &'static str) {
+    if !matches!(OPEN_CLOSE.try_lock(), Err(TryLockError::WouldBlock)) {
+        record("missing open/close lock");
+    }
+    record(call);
+}
+
 unsafe extern "C" fn get(config: *mut TransferConfig, fifo: u32) -> Status {
-    record("get");
+    record_locked("get");
     // SAFETY: configure supplies an exclusive SDK struct for this call.
     let cfg = unsafe { &mut *config };
     if fifo != 0 || cfg.size != 56 {
@@ -96,17 +108,22 @@ unsafe extern "C" fn get(config: *mut TransferConfig, fifo: u32) -> Status {
 }
 
 unsafe extern "C" fn set(config: *mut TransferConfig, fifo: u32) -> Status {
-    record("set");
+    record_locked("set");
     // SAFETY: configure retains the struct written by get.
     let cfg = unsafe { &*config };
     if fifo != 0 || cfg.stop_on_underrun != 1 || cfg.pipes[0].buffer_size != 32768 {
         return 6;
     }
-    FAKE.with_borrow(|f| f.set_error)
+    FAKE.with_borrow(|f| {
+        if let Some(stop) = &f.stop_on_set {
+            stop.store(true, Ordering::Release);
+        }
+        f.set_error
+    })
 }
 
 unsafe extern "system" fn open(_: *mut c_void, flag: u32, out: *mut Handle) -> Status {
-    record("open");
+    record_locked("open");
     let error = FAKE.with_borrow(|f| f.open_error);
     if error != 0 {
         return error;
@@ -114,13 +131,13 @@ unsafe extern "system" fn open(_: *mut c_void, flag: u32, out: *mut Handle) -> S
     if flag != 1 {
         return 6;
     }
-    // SAFETY: open_checked supplies one writable pointer. The fake handle is never dereferenced.
+    // SAFETY: HandleOps::open supplies a writable pointer. The fake handle is never dereferenced.
     unsafe { out.write(ptr::dangling_mut()) };
     0
 }
 
 unsafe extern "system" fn close(_: Handle) -> Status {
-    record("close");
+    record_locked("close");
     0
 }
 
@@ -257,19 +274,20 @@ fn api() -> Api {
     Api {
         count,
         detail,
-        open,
-        close,
+        handles: Handles {
+            raw: HandleOps {
+                create: open,
+                close,
+            },
+            get,
+            set,
+        },
         descriptor,
         string,
         control,
         abort,
         stream,
-        io: Io {
-            get,
-            set,
-            read,
-            write,
-        },
+        io: Io { read, write },
         _library: libloading::os::unix::Library::this().into(),
     }
 }
@@ -324,6 +342,25 @@ fn connect_checks_identity_and_never_retries_create() -> Result<()> {
 }
 
 #[test]
+fn stop_during_configuration_skips_create_and_releases_the_lock() -> Result<()> {
+    let api = api();
+    let stop = Arc::new(AtomicBool::new(false));
+    FAKE.with_borrow_mut(|f| f.stop_on_set = Some(Arc::clone(&stop)));
+    assert!(matches!(
+        api.open_checked(&board(), &stop),
+        Err(Error::Stopped)
+    ));
+    FAKE.with_borrow_mut(|f| {
+        assert_eq!(f.calls, ["get", "set"]);
+        f.calls.clear();
+        f.stop_on_set = None;
+    });
+    drop(api.open_checked(&board(), &AtomicBool::new(false))?);
+    FAKE.with_borrow(|f| assert_eq!(f.calls, ["get", "set", "open", "descriptor", "close"]));
+    Ok(())
+}
+
+#[test]
 fn settings_are_preserved_and_only_changed_before_open() {
     let api = api();
     let stop = AtomicBool::new(true);
@@ -331,7 +368,7 @@ fn settings_are_preserved_and_only_changed_before_open() {
         api.open_checked(&board(), &stop),
         Err(Error::Stopped)
     ));
-    stop.store(false, std::sync::atomic::Ordering::Release);
+    stop.store(false, Ordering::Release);
     FAKE.with_borrow_mut(|f| f.get_error = 4);
     assert!(matches!(
         api.open_checked(&board(), &stop),

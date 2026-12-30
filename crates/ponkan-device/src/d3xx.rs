@@ -1,17 +1,14 @@
 //! D3XX の機器アクセス。ハンドルの所有者と USB の呼び出しは一つの取得スレッドに限る。
 
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_void},
     ptr,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 mod firmware;
-#[cfg(windows)]
-mod init_read;
 mod initial;
-#[cfg(windows)]
-mod recovery;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -65,15 +62,54 @@ struct StringDescriptor {
     text: [u16; 256],
 }
 
-#[derive(Default)]
-struct Inventory {
-    available: Vec<DeviceInfo>,
-    #[cfg(windows)]
-    excluded: Vec<std::ffi::CString>,
-    #[cfg(windows)]
-    only_blank_busy: bool,
-    #[cfg(windows)]
-    has_unrelated: bool,
+struct Entry<'a> {
+    flags: u32,
+    id: u32,
+    location: u32,
+    name: &'a [u8],
+    serial: &'a CStr,
+}
+
+// FT_Create and FT_Close have the same ABI on both platforms. Linux wraps
+// this pair to serialize it with changes to the process-wide FIFO settings.
+struct HandleOps {
+    create: unsafe extern "system" fn(*mut c_void, u32, *mut Handle) -> Status,
+    close: unsafe extern "system" fn(Handle) -> Status,
+}
+
+impl HandleOps {
+    fn load(lib: &Library) -> Result<Self> {
+        // SAFETY: Api owns the D3XX library for the lifetime of both symbols.
+        unsafe {
+            Ok(Self {
+                create: *lib.get(b"FT_Create\0").map_err(Error::Library)?,
+                close: *lib.get(b"FT_Close\0").map_err(Error::Library)?,
+            })
+        }
+    }
+
+    fn open(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Handle> {
+        let (id, flag) = if !candidate.serial.is_empty() {
+            (candidate.serial.as_ptr().cast_mut().cast(), 1)
+        } else {
+            (candidate.index as usize as *mut c_void, 0x10)
+        };
+        let mut handle = ptr::null_mut();
+        check_stop(stop)?;
+        // SAFETY: FT_Create accepts a NUL-terminated serial or an index encoded in the pointer
+        // value according to flag. The serial and output pointer live through the call.
+        status(unsafe { (self.create)(id, flag, &mut handle) }, "FT_Create")?;
+        if handle.is_null() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(handle)
+    }
+
+    // SAFETY: the caller must own this live handle with no outstanding transfers.
+    unsafe fn close(&self, handle: Handle) {
+        // SAFETY: the caller transfers exclusive ownership for the final close.
+        unsafe { (self.close)(handle) };
+    }
 }
 
 pub(super) struct Api {
@@ -88,8 +124,7 @@ pub(super) struct Api {
         *mut u8,
         *mut Handle,
     ) -> Status,
-    open: unsafe extern "system" fn(*mut c_void, u32, *mut Handle) -> Status,
-    close: unsafe extern "system" fn(Handle) -> Status,
+    handles: platform::Handles,
     descriptor: unsafe extern "system" fn(Handle, *mut DeviceDescriptor) -> Status,
     string: unsafe extern "system" fn(Handle, u8, *mut StringDescriptor) -> Status,
     control: firmware::ControlTransfer,
@@ -121,8 +156,7 @@ impl Api {
                 detail: *lib
                     .get(b"FT_GetDeviceInfoDetail\0")
                     .map_err(Error::Library)?,
-                open: *lib.get(b"FT_Create\0").map_err(Error::Library)?,
-                close: *lib.get(b"FT_Close\0").map_err(Error::Library)?,
+                handles: platform::Handles::load(&lib)?,
                 descriptor: *lib
                     .get(b"FT_GetDeviceDescriptor\0")
                     .map_err(Error::Library)?,
@@ -139,15 +173,16 @@ impl Api {
     }
 
     pub(super) fn list(&self) -> Result<Vec<DeviceInfo>> {
-        Ok(self.inventory()?.available)
+        self.scan(|_, _| {})
     }
 
-    fn inventory(&self) -> Result<Inventory> {
+    // Windows recovery also needs the rows omitted from the public list.
+    fn scan(&self, mut excluded: impl FnMut(u32, Entry<'_>)) -> Result<Vec<DeviceInfo>> {
         let mut count = 0;
         // SAFETY: count points to a live writable DWORD and self keeps the module loaded.
         let code = unsafe { (self.count)(&mut count) };
         status(code, "FT_CreateDeviceInfoList")?;
-        let mut found = Inventory::default();
+        let mut found = Vec::new();
         for index in 0..count {
             let (mut flags, mut kind, mut id, mut location) = (0, 0, 0, 0);
             let mut serial = [0; 256];
@@ -169,147 +204,38 @@ impl Api {
                 )
             };
             status(code, "FT_GetDeviceInfoDetail")?;
-            let name = description.split(|c| *c == 0).next().unwrap_or_default();
-            let serial = std::ffi::CStr::from_bytes_until_nul(&serial)
-                .map_err(|_| Error::InvalidResponse)?
-                .to_owned();
-            if flags & 1 == 0
-                && id >> 16 == u32::from(VID)
-                && let Some(product) = PRODUCTS.into_iter().find(|p| p.as_bytes() == name)
+            let entry = Entry {
+                flags,
+                id,
+                location,
+                name: description.split(|c| *c == 0).next().unwrap_or_default(),
+                serial: CStr::from_bytes_until_nul(&serial).map_err(|_| Error::InvalidResponse)?,
+            };
+            if entry.flags & 1 == 0
+                && entry.id >> 16 == u32::from(VID)
+                && let Some(product) = PRODUCTS.into_iter().find(|p| p.as_bytes() == entry.name)
             {
-                found.available.push(DeviceInfo {
+                found.push(DeviceInfo {
                     index,
-                    serial,
-                    id,
-                    location,
+                    serial: entry.serial.to_owned(),
+                    id: entry.id,
+                    location: entry.location,
                     product,
                 });
-                continue;
-            }
-            #[cfg(windows)]
-            if flags & 1 != 0 || !serial.is_empty() {
-                // D3XX may hide the identity of an open device.
-                found.only_blank_busy = count == 1
-                    && flags == 1
-                    && id == 0
-                    && location == 0
-                    && name.is_empty()
-                    && serial.is_empty();
-                found.excluded.push(serial);
             } else {
-                found.has_unrelated = true;
+                excluded(count, entry);
             }
         }
         Ok(found)
     }
 
     fn open_checked(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        let (id, flag) = if !candidate.serial.is_empty() {
-            (candidate.serial.as_ptr().cast_mut().cast(), 1)
-        } else {
-            (candidate.index as usize as *mut c_void, 0x10)
-        };
-        #[cfg(target_os = "linux")]
-        let lock = platform::lock_open_close();
-        check_stop(stop)?;
-        #[cfg(target_os = "linux")]
-        {
-            self.io.configure()?;
-            check_stop(stop)?;
-        }
-        let mut handle = ptr::null_mut();
-        // SAFETY: FT_Create accepts a NUL-terminated serial or an index encoded in the pointer
-        // value according to flag. The serial and output pointer live through the call.
-        status(unsafe { (self.open)(id, flag, &mut handle) }, "FT_Create")?;
-        #[cfg(target_os = "linux")]
-        drop(lock);
-        if handle.is_null() {
-            return Err(Error::InvalidResponse);
-        }
         let device = Device {
             api: self,
-            handle,
+            handle: self.handles.open(candidate, stop)?,
             configured: false,
         };
         device.verify_product(candidate)?;
-        Ok(device)
-    }
-
-    pub(super) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        let initial = self.inventory()?;
-        #[cfg(target_os = "linux")]
-        {
-            if !initial.available.iter().any(|item| item.matches(candidate)) {
-                return Err(Error::Disconnected);
-            }
-            self.initialize(candidate, stop)
-        }
-        #[cfg(windows)]
-        recovery::connect(
-            candidate,
-            initial,
-            stop,
-            || self.inventory(),
-            || self.initialize(candidate, stop),
-        )
-    }
-
-    fn initialize(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        let check = || check_stop(stop);
-        let mut device = self.open_checked(candidate, stop)?;
-        #[cfg(windows)]
-        {
-            device.timeout(INPUT, 200)?;
-            device.timeout(OUTPUT, 200)?;
-        }
-        check()?;
-        device.write(SPI_ON)?;
-        let start = std::time::Instant::now();
-        device.drain(stop, start)?;
-        check()?;
-        std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
-        check()?;
-        device.write(SPI_ON)?;
-        device.write(&[0x80, 0x01, 0xab, 0x00])?;
-        device.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
-        let mut config = [0; 16];
-        if device.read_config(&mut config)? == 0 {
-            return Err(Error::InvalidResponse);
-        }
-        check()?;
-        device.write(&[0x80, 0x01, 0xab, 0])?;
-        device.write(SPI_OFF)?;
-
-        device.write(SPI_ON)?;
-        device.write(&[0x43, 0, 0, 0])?;
-        device.wait_for_firmware(stop)?;
-        device.write(SPI_OFF)?;
-        device.write(SPI_ON)?;
-        device.write(&[0x98, 0x05, 0x9f, 0])?;
-        let length = device.read_config(&mut config)?;
-        device.write(SPI_OFF)?;
-        if length < 4 {
-            return Err(Error::InvalidResponse);
-        }
-        check()?;
-        if config[3] == 0xc1 {
-            // On 3D-capable boards, firmware slot 0 selects the two-screen layout.
-            // cc3dsfs reasserts SPI access after the switch to enable game audio.
-            device.write(SPI_ON)?;
-            device.write(&[0x42, 0, 0, 0])?;
-            device.wait_for_firmware(stop)?;
-            device.write(SPI_ON)?;
-            device.write(SPI_OFF)?;
-        }
-
-        check()?;
-        device.set_stream()?;
-        device.configured = true;
-        device.abort(INPUT)?;
-        check()?;
-        device.set_stream()?;
-        #[cfg(windows)]
-        device.timeout(INPUT, 200)?;
         Ok(device)
     }
 }
@@ -321,6 +247,57 @@ pub(super) struct Device<'a> {
 }
 
 impl Device<'_> {
+    fn initialize(&mut self, stop: &AtomicBool) -> Result<()> {
+        let check = || check_stop(stop);
+        check()?;
+        self.write(SPI_ON)?;
+        let start = std::time::Instant::now();
+        self.drain(stop, start)?;
+        check()?;
+        std::thread::sleep(CONFIG_WAIT.saturating_sub(start.elapsed()));
+        check()?;
+        self.write(SPI_ON)?;
+        self.write(&[0x80, 0x01, 0xab, 0x00])?;
+        self.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
+        let mut config = [0; 16];
+        if self.read_config(&mut config)? == 0 {
+            return Err(Error::InvalidResponse);
+        }
+        check()?;
+        self.write(&[0x80, 0x01, 0xab, 0])?;
+        self.write(SPI_OFF)?;
+
+        self.write(SPI_ON)?;
+        self.write(&[0x43, 0, 0, 0])?;
+        self.wait_for_firmware(stop)?;
+        self.write(SPI_OFF)?;
+        self.write(SPI_ON)?;
+        self.write(&[0x98, 0x05, 0x9f, 0])?;
+        let length = self.read_config(&mut config)?;
+        self.write(SPI_OFF)?;
+        if length < 4 {
+            return Err(Error::InvalidResponse);
+        }
+        check()?;
+        if config[3] == 0xc1 {
+            // On 3D-capable boards, firmware slot 0 selects the two-screen layout.
+            // cc3dsfs reasserts SPI access after the switch to enable game audio.
+            self.write(SPI_ON)?;
+            self.write(&[0x42, 0, 0, 0])?;
+            self.wait_for_firmware(stop)?;
+            self.write(SPI_ON)?;
+            self.write(SPI_OFF)?;
+        }
+
+        check()?;
+        self.set_stream()?;
+        self.configured = true;
+        self.abort(INPUT)?;
+        check()?;
+        self.set_stream()?;
+        Ok(())
+    }
+
     // Recheck the *opened* device. Enumeration indices can change on unplug, and even a
     // serial is not proof of a product's identity. Send no board commands until this succeeds.
     fn verify_product(&self, candidate: &DeviceInfo) -> Result<()> {
@@ -372,11 +349,9 @@ impl Drop for Device<'_> {
         if self.configured {
             let _ = self.abort(INPUT);
         }
-        #[cfg(target_os = "linux")]
-        let _lock = platform::lock_open_close();
         // SAFETY: This Device owns exactly one successful FT_Create. All transfers have
         // completed, including aborted initialization reads. Its borrowed Api outlives this close.
-        unsafe { (self.api.close)(self.handle) };
+        unsafe { self.api.handles.close(self.handle) };
     }
 }
 

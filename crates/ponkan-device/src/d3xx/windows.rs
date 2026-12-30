@@ -1,7 +1,12 @@
+//! Windows x64 のパイプ設定、同期転送と初期化時の非同期読み取り。
+mod init_read;
+mod recovery;
+
 use super::{
-    Device, Error, Handle, INPUT, Library, OUTPUT, Result, Status, finish_write,
-    init_read::InitRead, status,
+    Api, AtomicBool, Device, DeviceInfo, Error, Handle, INPUT, Library, OUTPUT, Result, Status,
+    finish_write, status,
 };
+use init_read::InitRead;
 use libloading::os::windows::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary,
 };
@@ -10,8 +15,8 @@ use std::{ffi::c_void, ptr};
 pub(crate) const LIBRARY_NAME: &str = "FTD3XX.dll";
 pub(super) const WRITE: &str = "FT_WritePipe";
 pub(super) type Bool = i32;
-pub(super) type PipeIo =
-    unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut c_void) -> Status;
+pub(super) type Handles = super::HandleOps;
+type PipeIo = unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut c_void) -> Status;
 
 pub(super) fn load_library() -> Result<Library> {
     // SAFETY: restrict the vendor DLL search to the executable directory and System32.
@@ -27,7 +32,7 @@ pub(super) fn load_library() -> Result<Library> {
 
 pub(super) struct Io {
     timeout: unsafe extern "system" fn(Handle, u8, u32) -> Status,
-    pub(super) init_read: InitRead,
+    init_read: InitRead,
     read_ex: PipeIo,
     write: PipeIo,
 }
@@ -47,8 +52,27 @@ impl Io {
     }
 }
 
+impl Api {
+    pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        recovery::connect(
+            candidate,
+            self.inventory()?,
+            stop,
+            || self.inventory(),
+            || {
+                let mut device = self.open_checked(candidate, stop)?;
+                device.timeout(INPUT, 200)?;
+                device.timeout(OUTPUT, 200)?;
+                device.initialize(stop)?;
+                device.timeout(INPUT, 200)?;
+                Ok(device)
+            },
+        )
+    }
+}
+
 impl Device<'_> {
-    pub(super) fn timeout(&self, pipe: u8, millis: u32) -> Result<()> {
+    fn timeout(&self, pipe: u8, millis: u32) -> Result<()> {
         // SAFETY: handle is live, pipe is a fixed endpoint, timeout is nonzero.
         status(
             unsafe { (self.api.io.timeout)(self.handle, pipe, millis) },

@@ -1,7 +1,7 @@
 //! 初期化中だけ OVERLAPPED を使う。完了の確認まで取得スレッドがすべての領域を保持する。
-use super::{
+use super::PipeIo;
+use crate::d3xx::{
     Device, Duration, Error, Handle, INPUT, Library, Result, Status, initial::Drain, status,
-    windows::PipeIo,
 };
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -49,7 +49,7 @@ pub(super) struct InitRead {
 }
 
 impl Device<'_> {
-    pub(super) fn read_initial(
+    pub(in crate::d3xx) fn read_initial(
         &self,
         buffer: &mut [u8],
         drain: Option<&Drain<'_>>,

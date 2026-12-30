@@ -1,7 +1,7 @@
 //! Linux 版 D3XX 1.1.8 の同期転送。Ex 版はエンドポイントではなく FIFO 番号を取る。
 use super::{
-    Device, Error, Handle, INPUT, Library, OUTPUT, Result, Status, finish_write, initial::Drain,
-    status,
+    Api, AtomicBool, Device, DeviceInfo, Error, Handle, HandleOps, INPUT, Library, OUTPUT, Result,
+    Status, check_stop, finish_write, initial::Drain, status,
 };
 use std::sync::{Mutex, MutexGuard};
 
@@ -19,9 +19,10 @@ pub(super) fn load_library() -> Result<Library> {
 
 // The last FT_Close resets the process-wide FIFO settings. Hold this only across
 // Get/Set/Create or Close, never while streaming or joining a worker.
-pub(super) fn lock_open_close() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+static OPEN_CLOSE: Mutex<()> = Mutex::new(());
+
+fn lock_open_close() -> MutexGuard<'static, ()> {
+    OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[repr(C)]
@@ -48,28 +49,42 @@ struct TransferConfig {
 type Parameters = unsafe extern "C" fn(*mut TransferConfig, u32) -> Status;
 type Transfer = unsafe extern "C" fn(Handle, u8, *mut u8, u32, *mut u32, u32) -> Status;
 
-pub(super) struct Io {
+pub(super) struct Handles {
+    raw: HandleOps,
     get: Parameters,
     set: Parameters,
-    read: Transfer,
-    write: Transfer,
 }
 
-impl Io {
+impl Handles {
     pub(super) fn load(lib: &Library) -> Result<Self> {
-        // SAFETY: Linux ftd3xx.h uses DWORD timeouts, not OVERLAPPED pointers.
-        // The enclosing Api owns the library for the lifetime of these symbols.
+        // SAFETY: both functions take an FT_TRANSFER_CONF pointer and a DWORD FIFO index.
+        // Api retains the library until all devices have been closed.
         unsafe {
             Ok(Self {
+                raw: HandleOps::load(lib)?,
                 get: *lib.get(b"FT_GetTransferParams\0").map_err(Error::Library)?,
                 set: *lib.get(b"FT_SetTransferParams\0").map_err(Error::Library)?,
-                read: *lib.get(b"FT_ReadPipeEx\0").map_err(Error::Library)?,
-                write: *lib.get(b"FT_WritePipeEx\0").map_err(Error::Library)?,
             })
         }
     }
 
-    pub(super) fn configure(&self) -> Result<()> {
+    pub(super) fn open(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Handle> {
+        let _guard = lock_open_close();
+        check_stop(stop)?;
+        self.configure()?;
+        // The final stop check and FT_Create run under the same lock. Descriptor
+        // verification runs after return and can close a rejected device.
+        self.raw.open(candidate, stop)
+    }
+
+    // SAFETY: the caller must own this live handle with no outstanding transfers.
+    pub(super) unsafe fn close(&self, handle: Handle) {
+        let _guard = lock_open_close();
+        // SAFETY: the caller relinquishes the handle exactly once.
+        unsafe { self.raw.close(handle) };
+    }
+
+    fn configure(&self) -> Result<()> {
         let mut config = TransferConfig {
             size: size_of::<TransferConfig>() as u16,
             ..Default::default()
@@ -84,6 +99,35 @@ impl Io {
             status(code, "FT_SetTransferParams")?;
         }
         Ok(())
+    }
+}
+
+pub(super) struct Io {
+    read: Transfer,
+    write: Transfer,
+}
+
+impl Io {
+    pub(super) fn load(lib: &Library) -> Result<Self> {
+        // SAFETY: Linux ftd3xx.h uses DWORD timeouts, not OVERLAPPED pointers.
+        // The enclosing Api owns the library for the lifetime of these symbols.
+        unsafe {
+            Ok(Self {
+                read: *lib.get(b"FT_ReadPipeEx\0").map_err(Error::Library)?,
+                write: *lib.get(b"FT_WritePipeEx\0").map_err(Error::Library)?,
+            })
+        }
+    }
+}
+
+impl Api {
+    pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        if !self.list()?.iter().any(|item| item.matches(candidate)) {
+            return Err(Error::Disconnected);
+        }
+        let mut device = self.open_checked(candidate, stop)?;
+        device.initialize(stop)?;
+        Ok(device)
     }
 }
 

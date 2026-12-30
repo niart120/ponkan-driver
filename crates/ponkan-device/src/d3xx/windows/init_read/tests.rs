@@ -1,6 +1,9 @@
 use super::*;
-use crate::d3xx::{AtomicBool, Ordering, initial::DRAIN_LIMIT};
-use std::ptr;
+use crate::d3xx::initial::DRAIN_LIMIT;
+use std::{
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::Threading::{CreateEventW, SetEvent},
