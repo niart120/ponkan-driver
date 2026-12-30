@@ -1,18 +1,23 @@
 [package]
 name = "ponkan-device"
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["3ds", "capture", "usb", "video", "pcm"]
 categories = ["hardware-support", "multimedia::video", "multimedia::audio"]
-description = "Direct video and PCM capture from Loopy new 3DS XL boards on Windows x64"
+description = "Direct video and PCM capture from Loopy new 3DS XL boards on Windows x64 and Linux (experimental)"
 
 [dependencies]
 ponkan-core = { path = "../ponkan-core", version = "0.1.0" }
 thiserror = "2"
 libloading = "0.8.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_System_IO",
@@ -20,7 +25,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Security"] }
 
 [lints]
@@ -28,4 +33,4 @@ workspace = true
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
-targets = ["x86_64-pc-windows-msvc"]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

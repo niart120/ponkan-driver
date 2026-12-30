@@ -1,5 +1,18 @@
 # 変更履歴
 
+## ponkan-device 0.2.0（未公開）
+
+glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimental。両 CPU とも実機での映像・音声取得、終了、再接続は未検証。**
+
+0.1 系からは依存指定を `ponkan-device = "0.2"` に変更する。公開 API の呼び出し方と ponkan-core 0.1.0 への依存は変わらない。Windows では従来の非同期初期化と再試行条件を維持する。
+
+Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](README.md#linuxexperimental) が必要になる。同期読み書きを使い、初期化は一度だけ試みる。転送が映像と PCM の境界で止まるかは未確認。抜線などで D3XX が戻らない場合は終了処理も待ち続ける。
+
+| 検査環境 | D3XX | 検査範囲 |
+| --- | --- | --- |
+| Ubuntu 24.04、WSL2、x86_64 | Linux x64 1.1.8 | ビルド、模擬試験、実ライブラリでの未接続時の列挙と転送設定の読み戻し |
+| 同環境でクロスビルド、QEMU で Arm64 を実行 | [PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/) 同梱の Arm64 版 | 同上。公式 ARM v8 1.1.8 のヘッダー・共有ライブラリとの照合と Raspberry Pi での実行は未実施 |
+
 ## ponkan-device 0.1.1
 
 Windows x64 での初期化と再接続の安定性を改善した。公開 API の型と呼び出し方に変更はない。依存する ponkan-core は 0.1.0 のまま。

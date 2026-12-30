@@ -1,12 +1,14 @@
 # ponkan-device
 
-Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 x64. Reconnection after capture starts, frame pacing, gap filling, resampling, and streaming are left to the application.
+Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 x64 or Linux. The application handles reconnection after capture starts, frame pacing, gap filling, resampling, and streaming.
+
+**Linux support is Experimental.** Capture, shutdown, and reconnection with a physical board remain untested on both x86_64 and Arm64 Linux.
 
 ## Usage
 
 ```toml
 [dependencies]
-ponkan-device = "0.1.1"
+ponkan-device = "0.2"
 ```
 
 ```rust
@@ -44,20 +46,29 @@ Before the first valid transfer, the capture worker discards up to two fragments
 
 A `Frame` references internal buffers owned by `Device` until the next `read()`. Copy any data you need to keep. `Error::Packet` and `Error::WaitTimeout` keep the connection open for subsequent reads, while other errors stop the capture worker and require reconnecting. Use `DeviceInfo::serial()` to target a specific board and `clock_100ns()` to correlate timestamps on the same host.
 
-## Connection handling in 0.1.1
+## Connection handling
 
-The public API is unchanged. Initialization now drains residual video before reading configuration data. During firmware selection, the worker sends read-only USB `GET_STATUS` requests through `FT_ControlTransfer`. A failed request or a response other than two bytes ends the initialization attempt.
+Initialization drains residual video before reading configuration data. During firmware selection, the worker sends read-only USB `GET_STATUS` requests through `FT_ControlTransfer`. A failed request or a response other than two bytes ends the initialization attempt.
 
-If initialization fails with `FT_WritePipe` status 32 or `FT_Create` status 3, `connect()` retries once only if a uniquely identified board disappears and reappears. The retry must start within two seconds of cleanup. A failed retry preserves the original error.
+On Windows, if initialization fails with `FT_WritePipe` status 32 or `FT_Create` status 3, `connect()` retries once only if a uniquely identified board disappears and reappears. The retry must start within two seconds of cleanup. A failed retry preserves the original error. On Linux, initialization stops at the first failure.
 
 `connect()` waits up to four seconds for the USB worker to report readiness after it starts. After `Error::Timeout("connect")`, cleanup may still be in progress. Connecting to the same device returns `Error::Disconnected` until the worker finishes. If the driver never returns, restarting the application may be necessary.
 
 ## Runtime requirements
 
-The D3XX driver and DLL are loaded dynamically at runtime and are not required to build (neither is bundled):
+D3XX is loaded at runtime. You can build without it. Close other applications using the board and power on the 3DS before capturing.
+
+### Windows 11 x64
 
 - Install the [FTDI D3XX x64 driver](https://ftdichip.com/drivers/d3xx-drivers/) version 1.3.0.10 or later (check the version in Device Manager).
 - Place an x64 `FTD3XX.dll` beside the executable or in Windows System32. The DLL must support overlapped reads and `FT_ControlTransfer`. Version 1.3.0.10 was tested with an N3DSXL.2.
-- Close other applications using the board and power on the 3DS before capturing.
+
+### Linux with glibc (Experimental)
+
+Install [FTDI D3XX 1.1.8](https://ftdichip.com/drivers/d3xx-drivers/) for the application target (Linux x64 for x86_64, ARM v8 for Arm64 including 64-bit Raspberry Pi OS). Make `libftd3xx.so` available in a trusted library search path. Grant your user read and write access to the USB device using the supplied `51-ftd3xx.rules` as a reference.
+
+Linux uses synchronous transfers. Frame boundaries and behavior on unplug remain unverified. If D3XX blocks, `disconnect()` and dropping the device can block indefinitely. Compare `clock_100ns()` values only within the same Linux boot and time namespace. Windows host timestamps use a different clock from WSL2.
+
+Tests on Ubuntu 24.04 under WSL2 covered simulated transfers and, with an empty USB bus, enumeration and transfer settings. The x86_64 tests used D3XX 1.1.8. Arm64 tests ran under QEMU with the library bundled in [PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/). Comparison with the official ARM v8 1.1.8 package and testing on a Raspberry Pi are pending.
 
 [Transfer format and design](https://github.com/niart120/ponkan-driver/blob/main/docs/capture.md) · [Full example](https://github.com/niart120/ponkan-driver/blob/main/crates/ponkan-device/examples/capture.rs) · [MIT license](https://github.com/niart120/ponkan-driver/blob/main/LICENSE)

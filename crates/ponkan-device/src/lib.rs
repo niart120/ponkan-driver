@@ -1,7 +1,22 @@
-//! Windows x64 用の Ponkan 取得 API。利用可能な機器を [enumerate] で選び、
+//! Ponkan 取得 API。利用可能な機器を [enumerate] で選び、
 //! [DeviceInfo::connect] の後に [Device::read] で一転送ずつ受け取る。
+//!
+//! Windows 11 x64 と Linux（glibc の x86_64・Arm64）を対象とする。
+//! Linux は Experimental。実機での取得、終了、再接続は未検証。
 #![warn(missing_docs)]
 
+#[cfg(not(any(
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+compile_error!("ponkan-device supports Windows x64 or Linux GNU on x86_64 and aarch64");
+
+mod clock;
 mod d3xx;
 use ponkan_core::protocol::{
     MAX_STEREO_FRAMES, MAX_VALID_BYTES, Packet, TRANSFER_BYTES, VIDEO_BYTES,
@@ -14,14 +29,13 @@ pub use ponkan_core::{
 use std::{
     ffi::{CStr, CString},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -29,8 +43,8 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// DLL または必須の関数を読み込めない。
-    #[error("FTD3XX.dll: {0}")]
+    /// D3XX ライブラリまたは必須の関数を読み込めない。
+    #[error("{name}: {0}", name = d3xx::LIBRARY_NAME)]
     Library(#[source] libloading::Error),
     /// 対象が見つからない、使用中、識別情報が変わった、または切断された。
     #[error("selected device unavailable")]
@@ -100,12 +114,13 @@ impl DeviceInfo {
 
     /// この機器を開き、初期化の完了を待ってから連続取得を開始する。
     ///
-    /// 初期化中に FT_WritePipe が 32 または FT_Create が 3 を返し、固有のシリアルを
+    /// Windows で初期化中に FT_WritePipe が 32 または FT_Create が 3 を返し、固有のシリアルを
     /// 持つ機器が一度消えて再出現した場合に限り、2 秒以内に一度だけ再試行する。
     /// 再試行の失敗時は最初のエラーを返す。準備待ちの期限は延長しない。
+    /// Linux では初期化を再試行しない。
     ///
     /// # Errors
-    /// スレッドの起動、DLL の読み込み、対象の再確認、初期化に失敗すると返す。
+    /// スレッドの起動、D3XX ライブラリの読み込み、対象の再確認、初期化に失敗すると返す。
     /// ファームウェア選択後の USB 状態照会に失敗すると接続を中止する。
     /// 応答が 2 バイトでなければ [Error::InvalidResponse] を返す。
     /// 初期化時に残留データの排出が 750 ms 以内に完了しなければ
@@ -115,7 +130,7 @@ impl DeviceInfo {
     pub fn connect(&self) -> Result<Device> {
         let selected = Reservation::acquire(self)?;
         Device::start(move |pipe| {
-            // Drop the reservation after the device and DLL, even if the caller timed out.
+            // Drop the reservation after the device and library, even if the caller timed out.
             let reservation = selected;
             let api = d3xx::Api::load()?;
             let device = api.connect(&reservation.0, &pipe.stop)?;
@@ -156,24 +171,20 @@ impl Drop for Reservation {
 /// 使用中の機器を除く対応ボードを列挙する。該当機器がなければ空になる。
 ///
 /// # Errors
-/// DLL を読み込めない場合や D3XX が機器情報を返せない場合に失敗する。
+/// D3XX ライブラリを読み込めない場合や D3XX が機器情報を返せない場合に失敗する。
 pub fn enumerate() -> Result<Vec<DeviceInfo>> {
     d3xx::Api::load()?.list()
 }
 
-/// 同じ PC の同じ起動中に比較できる QPC 時刻を 100 ns 単位で返す。UTC ではない。
+/// 同じ OS の起動中に別プロセスと比較できる単調時計の値を 100 ns 単位で返す。
+///
+/// Windows は QPC、Linux はサスペンド時間を除く `CLOCK_MONOTONIC` を使う。
+/// Linux では同じ時刻名前空間に限る。UTC や WSL2 とホストの間では直接比較できない。
+///
+/// # Panics
+/// Linux で OS が `CLOCK_MONOTONIC` の読み取りに失敗した場合にパニックする。
 pub fn clock_100ns() -> u64 {
-    static FREQUENCY: OnceLock<i64> = OnceLock::new();
-    let mut count = 0;
-    // SAFETY: count は書き込み可能な i64。Windows 11 x64 は QPC をサポートする。
-    unsafe { QueryPerformanceCounter(&mut count) };
-    let frequency = *FREQUENCY.get_or_init(|| {
-        let mut frequency = 0;
-        // SAFETY: 出力は有効な i64 で、対象 OS では周波数は正の定数。
-        unsafe { QueryPerformanceFrequency(&mut frequency) };
-        frequency
-    });
-    (i128::from(count) * 10_000_000 / i128::from(frequency)) as u64
+    clock::now()
 }
 
 /// 一回の USB 読み取りから得た画像と音声。次の読み取りまで借用できる。
@@ -339,6 +350,7 @@ impl Device {
     }
 
     /// 取得を止めて USB の解放を待つ。破棄時にも同じ処理を行う。
+    /// D3XX の同期呼び出しが戻らない場合は終了までの時間を保証できない。
     pub fn disconnect(self) {
         drop(self);
     }

@@ -1,19 +1,9 @@
 //! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
-use super::{AtomicBool, DeviceInfo, Duration, Error, Ordering, Result};
-use std::{ffi::CString, time::Instant};
+use super::{AtomicBool, DeviceInfo, Duration, Error, Inventory, Ordering, Result};
+use std::time::Instant;
 
 const WINDOW: Duration = Duration::from_secs(2);
 const INTERVAL: Duration = Duration::from_millis(50);
-
-#[derive(Default)]
-pub(super) struct Inventory {
-    pub(super) available: Vec<DeviceInfo>,
-    // Includes busy entries with a missing serial, and other products sharing a serial.
-    pub(super) excluded: Vec<CString>,
-    pub(super) only_blank_busy: bool,
-    // Unsupported idle devices without a serial still count towards the raw list size.
-    pub(super) has_unrelated: bool,
-}
 
 #[derive(Debug, PartialEq)]
 enum Presence {
@@ -129,7 +119,7 @@ fn reappeared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, ffi::CString};
 
     fn board(serial: &str) -> DeviceInfo {
         DeviceInfo {

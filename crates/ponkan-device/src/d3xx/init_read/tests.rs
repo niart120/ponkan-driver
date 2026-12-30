@@ -1,27 +1,10 @@
 use super::*;
+use crate::d3xx::{AtomicBool, Ordering, initial::DRAIN_LIMIT};
 use std::ptr;
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::Threading::{CreateEventW, SetEvent},
 };
-
-#[test]
-fn config_accepts_short_responses_but_never_truncates_a_long_transfer() {
-    let packet = [0x5a; CONFIG_TRANSFER];
-    for n in [4, 6, 8, 16] {
-        let mut response = [0; 16];
-        assert_eq!(copy_config(&packet[..n], &mut response).unwrap(), n);
-        assert_eq!(response[..n], packet[..n]);
-    }
-    for n in [17, 512, 1024] {
-        let mut response = [0; 16];
-        assert!(matches!(
-            copy_config(&packet[..n], &mut response),
-            Err(Error::InvalidResponse)
-        ));
-        assert_eq!(response, [0; 16]);
-    }
-}
 
 #[derive(Default)]
 struct Fake {
@@ -174,57 +157,6 @@ fn short_data_is_drained_until_empty_and_aborted_once() {
             );
         }
     }
-}
-
-#[test]
-fn drain_stops_before_another_read_or_accepting_late_cleanup() {
-    for n in [0, 1] {
-        let stop = AtomicBool::new(false);
-        let drain = Drain {
-            stop: &stop,
-            deadline: Instant::now() + DRAIN_LIMIT,
-        };
-        let result = drain.until_empty(|| {
-            stop.store(true, Ordering::Release);
-            Ok(n)
-        });
-        assert!(matches!(result, Err(Error::Stopped)));
-        assert!(matches!(
-            drain.until_empty(|| unreachable!()),
-            Err(Error::Stopped)
-        ));
-        let stop = AtomicBool::new(false);
-        let drain = Drain {
-            stop: &stop,
-            deadline: Instant::now() + Duration::from_millis(5),
-        };
-        let result = drain.until_empty(|| {
-            std::thread::sleep(Duration::from_millis(10));
-            Ok(n)
-        });
-        assert!(matches!(result, Err(Error::Timeout("drain"))));
-        assert!(matches!(
-            drain.until_empty(|| unreachable!()),
-            Err(Error::Timeout("drain"))
-        ));
-    }
-}
-
-#[test]
-fn drain_does_not_reset_its_deadline_after_progress() {
-    let stop = AtomicBool::new(false);
-    let drain = Drain {
-        stop: &stop,
-        deadline: Instant::now() + Duration::from_millis(20),
-    };
-    let mut reads = 0;
-    let result = drain.until_empty(|| {
-        reads += 1;
-        assert!(reads < 100);
-        std::thread::sleep(Duration::from_millis(2));
-        Ok(8190)
-    });
-    assert!(matches!(result, Err(Error::Timeout("drain"))));
 }
 
 #[test]
