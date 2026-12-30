@@ -16,7 +16,6 @@ pub(crate) const LIBRARY_NAME: &str = "FTD3XX.dll";
 pub(super) const WRITE: &str = "FT_WritePipe";
 pub(super) type Bool = i32;
 pub(super) type Handles = super::HandleOps;
-pub(super) type LoadedLibrary = Library;
 type PipeIo = unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut c_void) -> Status;
 
 pub(super) fn load_library() -> Result<Library> {

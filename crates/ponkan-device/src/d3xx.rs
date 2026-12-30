@@ -130,7 +130,7 @@ pub(super) struct Api {
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
     stream: unsafe extern "system" fn(Handle, Bool, Bool, u8, u32) -> Status,
     io: platform::Io,
-    _library: platform::LoadedLibrary,
+    _library: Library,
 }
 
 fn status(code: Status, function: &'static str) -> Result<()> {
@@ -142,8 +142,14 @@ fn status(code: Status, function: &'static str) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+pub(super) static LOAD_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl Api {
     pub(super) fn load() -> Result<Self> {
+        #[cfg(test)]
+        LOAD_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let lib = platform::load_library()?;
         // SAFETY: the shared declarations follow ftd3xx.h. The system ABI is C on Linux.
         // All function pointers are private and Api retains the module until every Device is closed.
