@@ -1,19 +1,25 @@
 //! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
-use super::{AtomicBool, DeviceInfo, Duration, Error, Ordering, Result};
+use crate::d3xx::{Api, AtomicBool, DeviceInfo, Duration, Entry, Error, Ordering, Result};
 use std::{ffi::CString, time::Instant};
-
-const WINDOW: Duration = Duration::from_secs(2);
-const INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(super) struct Inventory {
-    pub(super) available: Vec<DeviceInfo>,
-    // Includes busy entries with a missing serial, and other products sharing a serial.
-    pub(super) excluded: Vec<CString>,
-    pub(super) only_blank_busy: bool,
-    // Unsupported idle devices without a serial still count towards the raw list size.
-    pub(super) has_unrelated: bool,
+    available: Vec<DeviceInfo>,
+    excluded: Vec<CString>,
+    only_blank_busy: bool,
+    has_unrelated: bool,
 }
+
+impl Api {
+    pub(super) fn inventory(&self) -> Result<Inventory> {
+        let mut found = Inventory::default();
+        found.available = self.scan(|count, entry| found.exclude(count, entry))?;
+        Ok(found)
+    }
+}
+
+const WINDOW: Duration = Duration::from_secs(2);
+const INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, PartialEq)]
 enum Presence {
@@ -25,6 +31,22 @@ enum Presence {
 }
 
 impl Inventory {
+    fn exclude(&mut self, count: u32, entry: Entry<'_>) {
+        if entry.flags & 1 != 0 || !entry.serial.is_empty() {
+            // D3XX may hide the identity of an open device.
+            self.only_blank_busy = count == 1
+                && entry.flags == 1
+                && entry.id == 0
+                && entry.location == 0
+                && entry.name.is_empty()
+                && entry.serial.is_empty();
+            self.excluded.push(entry.serial.to_owned());
+        } else {
+            // Unsupported idle devices without a serial still count towards the raw list size.
+            self.has_unrelated = true;
+        }
+    }
+
     fn presence(&self, target: &DeviceInfo) -> Presence {
         if self.only_blank_busy {
             return Presence::BlankBusy;
@@ -158,17 +180,24 @@ mod tests {
     #[test]
     fn blank_busy_requires_immediate_empty_inventory_before_unique_return() {
         use Presence::*;
-        let blank = Inventory {
-            excluded: vec![CString::default()],
-            only_blank_busy: true,
-            ..Inventory::default()
+        let excluded = |count, flags, serial| {
+            let mut found = Inventory::default();
+            found.exclude(
+                count,
+                Entry {
+                    flags,
+                    id: 0,
+                    location: 0,
+                    name: b"",
+                    serial,
+                },
+            );
+            found.presence(&board("one"))
         };
-        assert_eq!(blank.presence(&board("one")), BlankBusy);
-        let unrelated = Inventory {
-            has_unrelated: true,
-            ..Inventory::default()
-        };
-        assert_eq!(unrelated.presence(&board("one")), Missing);
+        assert_eq!(excluded(1, 1, c""), BlankBusy);
+        assert_eq!(excluded(2, 1, c""), Uncertain);
+        assert_eq!(excluded(1, 1, c"one"), Uncertain);
+        assert_eq!(excluded(1, 0, c""), Missing);
         let check = |states: Vec<Presence>| {
             let mut scans = states.into_iter();
             let mut waits = 0;

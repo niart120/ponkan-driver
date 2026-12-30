@@ -4,7 +4,7 @@ use super::{
 };
 use std::time::Instant;
 
-// FT_SETUP_PACKET is passed by value in the Windows D3XX ABI.
+// FT_SETUP_PACKET is passed by value on both supported D3XX ABIs.
 #[repr(C)]
 pub(super) struct SetupPacket {
     request_type: u8,
@@ -33,7 +33,7 @@ impl Device<'_> {
             || start.elapsed(),
             std::thread::sleep,
             || {
-                // SAFETY: this worker exclusively owns the open handle and keeps the DLL
+                // SAFETY: this worker exclusively owns the open handle and keeps the library
                 // loaded until the synchronous control transfer returns, even on timeout.
                 unsafe { get_status(self.handle, self.api.control) }
             },
@@ -194,7 +194,11 @@ mod tests {
 
     #[test]
     fn exactly_two_bytes_required_and_control_failures_end_the_wait() {
-        assert_eq!(size_of::<SetupPacket>(), 8);
+        assert_eq!(
+            (size_of::<SetupPacket>(), align_of::<SetupPacket>()),
+            (8, 2)
+        );
+        assert_eq!(std::mem::offset_of!(SetupPacket, length), 6);
         for (code, count) in [(0, 2), (0, 0), (0, 1), (0, 3), (2, 0), (19, 0), (32, 0)] {
             let mut fake = Fake {
                 code,

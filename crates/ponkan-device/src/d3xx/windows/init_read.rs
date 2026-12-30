@@ -1,7 +1,7 @@
 //! 初期化中だけ OVERLAPPED を使う。完了の確認まで取得スレッドがすべての領域を保持する。
-use super::{
-    AtomicBool, Device, Duration, Error, Handle, INPUT, Library, Ordering, PipeIo, Result, Status,
-    status,
+use super::PipeIo;
+use crate::d3xx::{
+    Device, Duration, Error, Handle, INPUT, Library, Result, Status, initial::Drain, status,
 };
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -16,35 +16,7 @@ const PENDING: Status = 24;
 const INCOMPLETE: Status = 25;
 // Allow the 200 ms driver timeout to complete before forcing a host-side abort.
 const WAIT_MS: u32 = 500;
-const DRAIN_LIMIT: Duration = Duration::from_millis(750);
 const STOP_CHECK: Duration = Duration::from_millis(50);
-
-struct Drain<'a> {
-    deadline: Instant,
-    stop: &'a AtomicBool,
-}
-
-impl Drain<'_> {
-    fn check(&self) -> Result<()> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(Error::Stopped);
-        }
-        if Instant::now() >= self.deadline {
-            return Err(Error::Timeout("drain"));
-        }
-        Ok(())
-    }
-
-    fn until_empty(&self, mut read: impl FnMut() -> Result<usize>) -> Result<()> {
-        loop {
-            self.check()?;
-            if read()? == 0 {
-                // The final abort may itself have blocked.
-                return self.check();
-            }
-        }
-    }
-}
 
 // SAFETY: event belongs to the outstanding request and stays live throughout.
 unsafe fn wait(event: Handle, drain: Option<&Drain<'_>>) -> Result<()> {
@@ -67,18 +39,6 @@ unsafe fn wait(event: Handle, drain: Option<&Drain<'_>>) -> Result<()> {
     }
 }
 
-// Request whole bulk packets at both High Speed (512) and SuperSpeed (1024).
-// The protocol still accepts at most 16 bytes per configuration response.
-const CONFIG_TRANSFER: usize = 1024;
-
-fn copy_config(packet: &[u8], response: &mut [u8; 16]) -> Result<usize> {
-    response
-        .get_mut(..packet.len())
-        .ok_or(Error::InvalidResponse)?
-        .copy_from_slice(packet);
-    Ok(packet.len())
-}
-
 type EventOp = unsafe extern "system" fn(Handle, *mut OVERLAPPED) -> Status;
 
 pub(super) struct InitRead {
@@ -89,26 +49,16 @@ pub(super) struct InitRead {
 }
 
 impl Device<'_> {
-    pub(super) fn drain(&self, stop: &AtomicBool, start: Instant) -> Result<()> {
-        let drain = Drain {
-            deadline: start + DRAIN_LIMIT,
-            stop,
-        };
-        let mut buffer = vec![0; 0x100000];
-        drain.until_empty(|| self.read_initial(&mut buffer, Some(&drain)))
-    }
-
-    pub(super) fn read_config(&self, buffer: &mut [u8; 16]) -> Result<usize> {
-        let mut packet = [0; CONFIG_TRANSFER];
-        let n = self.read_initial(&mut packet, None)?;
-        copy_config(&packet[..n], buffer)
-    }
-
-    fn read_initial(&self, buffer: &mut [u8], drain: Option<&Drain<'_>>) -> Result<usize> {
+    pub(in crate::d3xx) fn read_initial(
+        &self,
+        buffer: &mut [u8],
+        drain: Option<&Drain<'_>>,
+    ) -> Result<usize> {
         // SAFETY: self owns a live handle and borrows the DLL for this entire call.
         // There are no concurrent pipe operations or other outstanding requests.
         unsafe {
             self.api
+                .io
                 .init_read
                 .run(self.handle, buffer, drain, self.api.abort)
         }

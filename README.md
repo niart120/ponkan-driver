@@ -4,6 +4,8 @@ Loopy 製 new 3DS XL キャプチャボード（`N3DSXL` / `N3DSXL.2`）から�
 
 取得開始後の再接続、欠落補完、再生周期や遅延の制御、音声の再標本化、配信や仮想入力は対象外です。必要に応じて利用側で実装してください。
 
+**Linux 対応は Experimental です。** x86_64 と Arm64（glibc）を対象としています。Linux 実機での映像・音声取得、終了、再接続は未検証です。[検証範囲と制約](CHANGELOG.md)を確認してください。
+
 ## 導入
 
 crates.io から導入するには、`Cargo.toml` に次の依存関係を追加します。
@@ -13,7 +15,7 @@ crates.io から導入するには、`Cargo.toml` に次の依存関係を追加
 ponkan-device = "0.1"
 ```
 
-接続処理の修正は `ponkan-device` 0.1.1 に含まれます。[変更履歴](CHANGELOG.md)で更新内容を、`cargo tree -i ponkan-device` で実際の利用バージョンを確認できます。0.1.0 を使用中の場合は、0.1.1 の公開後に `cargo update -p ponkan-device --precise 0.1.1` で更新できます。
+0.1 系は Windows 専用です。Linux 対応は 0.2.0 からです。公開前に試す場合は、実装を含むローカルの `crates/ponkan-device` をパス依存で指定してください。
 
 Git から導入する場合は、代わりに次の指定を使います。
 
@@ -65,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 状況 | ライブラリの動作と利用側の対応 |
 |---|---|
-| 初期化中の一時消失 | 特定の D3XX エラー後に対象が消失し、同じ機器を再び一意に識別できた場合に限り、後始末から 2 秒以内に一度だけ再試行を開始します。[再試行の条件](docs/decisions/0008-initialization-recovery.md)を参照してください。 |
+| 初期化中の一時消失 | Windows は[再試行の条件](docs/decisions/0008-initialization-recovery.md)を満たす場合に限り、後始末から 2 秒以内に一度だけ再試行を開始します。Linux は初回の失敗を返します。 |
 | 接続のタイムアウト | `connect()` は取得スレッド起動後、再試行を含めて最長 4 秒間、準備完了を待ちます。`Error::Timeout("connect")` 後の後始末中は、同じ機器への接続が `Error::Disconnected` になります。ドライバーが復帰しなければアプリの再起動が必要になる場合があります。 |
 | 取得開始時の断片 | 最初の有効転送までに届く 1～518,399 バイトの転送を、接続ごとに最大 2 件読み捨てます。 |
 | 読み取りエラー | `Error::Packet` と `Error::WaitTimeout` では、接続を保ったまま次の `read()` を呼べます。それ以外のエラーでは必要に応じて再接続してください。 |
@@ -75,11 +77,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 実行環境
 
-`ponkan-device` で実機から取得するには、Windows 11 x64 環境で次の準備が必要です。ドライバーと DLL は実行時に読み込むため、ビルド時には不要です（本リポジトリには同梱していません）。
+D3XX は実行時に読み込みます。ビルド時には不要で、本リポジトリには同梱していません。取得前にボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
+
+### Windows 11 x64
 
 - **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
-- **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。0.1.1 では同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。DLL 1.3.0.10 で実機確認しています。
-- **実機の準備**: ボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
+- **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。DLL 1.3.0.10 で実機確認しています。
+
+### Linux（Experimental）
+
+[FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) から D3XX 1.1.8 の Linux x64 版（x86_64）または ARM v8 版（Arm64）を選び、アプリの実行環境で `libftd3xx.so` を読み込めるようにしてください。64 ビット版 Raspberry Pi OS では ARM v8 版を使います。
+
+実行ユーザーに対象 USB 機器の読み書き権限が必要です。配布物の `51-ftd3xx.rules` を参考に、対象機器と利用者に合わせて udev を設定してください。WSL2 では別途 USB/IP で機器を割り当ててください。
+
+Linux では同じ `ponkan-device` 内で同時に接続できるのは 1 台です。列挙・接続・取得・後始末の最中に別の列挙や接続を試みると、待機せず `Error::Disconnected` を返します。接続中のボードを切り替えるときは、先に `disconnect()` を呼んでください。
+
+WSL2 の Ubuntu 24.04 で、x86_64 は D3XX 1.1.8、Arm64 は QEMU と [PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/) 同梱の Arm64 版を使い、模擬試験と機器未接続時の列挙・転送設定の確認を行いました。Arm64 版と公式 1.1.8 配布物との照合、Raspberry Pi での動作確認は未実施です。実機では転送の区切りや、抜線後に読み取りが完了して終了できるかを確認できていません。
+
+未接続での列挙と転送設定の読み戻しだけを確認するには、USB バスが見え、ボードを接続していない状態で次を実行します。
+
+```sh
+cargo test --locked -p ponkan-device real_library_without_board -- --ignored --nocapture
+```
 
 ## 実機での動作確認
 
@@ -107,4 +126,4 @@ cargo run --release --locked --example check_stream -- 3600
 
 ## ライセンス
 
-Ponkan は [MIT ライセンス](LICENSE) で提供します。FTDI のドライバーと DLL には FTDI の利用条件が適用されます。
+Ponkan は [MIT ライセンス](LICENSE) で提供します。FTDI のドライバーとライブラリには FTDI の利用条件が適用されます。
