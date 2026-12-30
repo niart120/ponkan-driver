@@ -11,7 +11,7 @@ Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイト�
 | 環境 | 検査範囲 |
 | --- | --- |
 | Windows 11 x64 | 自動テスト 54 件とドキュメントテスト 2 件に合格。WDF 1.3.0.10 と WinUSB 1.4.0.6 の実 DLL で、ボード未接続時の空の列挙、接続失敗、再列挙を確認 |
-| Windows Arm64 | x64 から両クレートのテストと全サンプルをクロスビルド。WinUSB 1.4.0.6 の Arm64 DLL は静的に照合。Arm64 での実行は未確認 |
+| Windows 11 Arm64 | [GitHub Actions の Arm64 環境](https://github.com/niart120/ponkan-driver/actions/runs/52713305211)で自動テスト 54 件とドキュメントテスト 2 件に合格。全サンプルをビルドし、D3XX を使わずに `discover()` が候補 0 件で正常終了。WinUSB 1.4.0.6 の Arm64 DLL は静的に照合し、実 DLL での未接続試験は未実施 |
 
 ## ponkan-device 0.2.0
 
