@@ -8,20 +8,17 @@ Loopy 製 new 3DS XL キャプチャボード（`N3DSXL` / `N3DSXL.2`）から�
 
 ## 導入
 
-crates.io から導入するには、`Cargo.toml` に次の依存関係を追加します。
-
-```toml
-[dependencies]
-ponkan-device = "0.1"
-```
-
-0.1 系は Windows 専用です。Linux 対応は 0.2.0 からです。公開前に試す場合は、実装を含むローカルの `crates/ponkan-device` をパス依存で指定してください。
-
-Git から導入する場合は、代わりに次の指定を使います。
+このリポジトリのコードを使うには、`Cargo.toml` に次の依存関係を追加します。
 
 ```toml
 [dependencies]
 ponkan-device = { git = "https://github.com/niart120/ponkan-driver" }
+```
+
+代わりに [crates.io の公開版](https://crates.io/crates/ponkan-device) を使う場合は、次のコマンドで追加します。Linux 対応と `discover()` は 0.2.0 以降で利用できます。
+
+```sh
+cargo add ponkan-device
 ```
 
 USB 転送データの解析や画像合成のみを行う場合は、OS 非依存（`no_std` + `alloc`）の `ponkan-core` を使用してください。利用例は [crates/ponkan-core/README.md](crates/ponkan-core/README.md) にあります。
@@ -65,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 接続とエラー処理
 
-0.2 系では Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台です。接続中も `discover()` で切り替え先を探せます。OS が認識した候補には使用中の機器も含まれます。探索には D3XX は不要です。
+Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台です。接続中も `discover()` で切り替え先を探せます。OS が認識した候補には使用中の機器も含まれます。探索には D3XX は不要です。
 
 切り替えるときは `disconnect()` の完了後に `enumerate()` を呼び、選んだ候補の `find_in(&devices)` に列挙結果全体を渡してください。照合できない場合は `None` が返ります。シリアル番号のない機器は最新の一覧から選べます。同じ番号の機器が複数ある場合は、接続したい一台だけを残して再列挙してください。`connect()` でも接続直前に番号の重複を検出すると、機器を開かずに `Error::Disconnected` を返します。
 
@@ -88,7 +85,7 @@ D3XX は実行時に読み込みます。ビルド時には不要で、本リポ
 ### Windows 11 x64
 
 - **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
-- **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。DLL 1.3.0.10 で実機確認しています。
+- **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。
 
 ### Linux（Experimental）
 
@@ -96,7 +93,7 @@ D3XX は実行時に読み込みます。ビルド時には不要で、本リポ
 
 実行ユーザーに対象 USB 機器の読み書き権限が必要です。配布物の `51-ftd3xx.rules` を参考に、対象機器と利用者に合わせて udev を設定してください。WSL2 では別途 USB/IP で機器を割り当ててください。
 
-WSL2 の Ubuntu 24.04 で、x86_64 は D3XX 1.1.8、Arm64 は QEMU と [PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/) 同梱の Arm64 版を使い、模擬試験と機器未接続時の列挙・転送設定の確認を行いました。Arm64 版と公式 1.1.8 配布物との照合、Raspberry Pi での動作確認は未実施です。実機では転送の区切りや、抜線後に読み取りが完了して終了できるかを確認できていません。
+抜線などで D3XX の読み取りが完了しない場合、`disconnect()` や `Device` の破棄も待ち続けます。
 
 未接続での列挙と転送設定の読み戻しだけを確認するには、USB バスが見え、ボードを接続していない状態で次を実行します。
 
