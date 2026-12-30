@@ -67,7 +67,7 @@ pub enum Error {
     /// 同じ ponkan-device 内で別の列挙や接続が進行中。取得中や後始末中も含む。
     #[error("another enumeration or connection is active")]
     Busy,
-    /// 対象が見つからない、機器が使用中、識別情報が変わった、または切断された。
+    /// 対象が見つからない、使用中、一意に識別できない、または切断された。
     #[error("selected device unavailable")]
     Disconnected,
     /// 転送待ちが 1 秒を超えた。再度読み取りを呼べる。
@@ -125,6 +125,12 @@ impl DeviceInfo {
         self.index
     }
 
+    fn unique_by_serial<'a>(devices: &'a [Self], serial: &CStr) -> Option<&'a Self> {
+        let mut matches = devices.iter().filter(|d| d.serial() == serial);
+        let device = matches.next()?;
+        matches.next().is_none().then_some(device)
+    }
+
     fn matches(&self, other: &Self) -> bool {
         self.id == other.id
             && self.product == other.product
@@ -142,7 +148,8 @@ impl DeviceInfo {
     ///
     /// # Errors
     /// 別の列挙や接続が進行中なら、対象機器を問わず待機せずに [Error::Busy] を返す。
-    /// 再列挙で対象が見つからない場合や識別情報が一致しない場合は [Error::Disconnected] を返す。
+    /// 再列挙で対象が見つからない、識別情報が一致しない、または空でないシリアル番号が
+    /// 重複する場合は、機器を開かずに [Error::Disconnected] を返す。
     /// スレッドの起動、D3XX ライブラリの読み込み、対象の再確認、初期化に失敗すると返す。
     /// ファームウェア選択後の USB 状態照会に失敗すると接続を中止する。
     /// 応答が 2 バイトでなければ [Error::InvalidResponse] を返す。

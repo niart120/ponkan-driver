@@ -111,9 +111,10 @@ impl Io {
 
 impl Api {
     pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        if !self.list()?.iter().any(|item| item.matches(candidate)) {
-            return Err(Error::Disconnected);
-        }
+        let mut serial_excluded = false;
+        let available =
+            self.scan(|_, entry| serial_excluded |= entry.serial == candidate.serial())?;
+        super::check_target(candidate, &available, serial_excluded)?;
         let mut device = self.open_checked(candidate, stop)?;
         device.initialize(stop)?;
         device.set_read_timeout(TIMEOUT_MS)?;

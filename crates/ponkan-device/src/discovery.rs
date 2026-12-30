@@ -70,10 +70,8 @@ impl DiscoveredDevice {
         if self.duplicate {
             return None;
         }
-        let mut matches = devices.iter().filter(|d| d.serial() == serial);
-        let device = matches.next()?;
-        (matches.next().is_none() && device.id == self.id && device.product == self.product)
-            .then_some(device)
+        DeviceInfo::unique_by_serial(devices, serial)
+            .filter(|d| d.id == self.id && d.product == self.product)
     }
 }
 

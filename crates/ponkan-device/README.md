@@ -50,7 +50,7 @@ A `Frame` references internal buffers owned by `Device` until the next `read()`.
 
 Windows and Linux support one active board per process. Use `discover()` to look for another board while capturing. It reads the OS USB inventory without loading D3XX. Candidates can include boards already in use. An empty list means no candidates were found. If the OS inventory is inaccessible, the call returns `Error::Discovery`.
 
-To switch boards, disconnect the current device and call `enumerate()`. Pass the complete result to `selected.find_in(&devices)`, where `selected` is a `DiscoveredDevice`. This returns a matching `DeviceInfo` reference only when the serial is unique in both lists and the product and USB IDs agree. If it returns `None`, select a board again from the new enumeration.
+To switch boards, disconnect the current device and call `enumerate()`. Pass the complete result to `selected.find_in(&devices)`, where `selected` is a `DiscoveredDevice`. This returns a matching `DeviceInfo` reference only when the serial is unique in both lists and the product and USB IDs agree. You can select a board without a serial directly from the new enumeration. If several devices share a serial, unplug the others and enumerate again. If D3XX reports a duplicate serial during the final check, `connect()` returns `Error::Disconnected` without opening a device.
 
 While the same instance of `ponkan-device` is enumerating, connecting, capturing, or cleaning up, another call to `enumerate()` or `connect()` immediately returns `Error::Busy`, even for a different board. If the selected board is missing when `connect()` checks it again, the call returns `Error::Disconnected`.
 

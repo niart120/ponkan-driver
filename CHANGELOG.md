@@ -10,6 +10,8 @@ glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimenta
 
 接続中も D3XX を使わずに候補を探せる `discover()` を追加した。OS の一覧を取得できない場合は `Error::Discovery` を返す。切断後は `DiscoveredDevice::find_in()` で候補と最新の列挙結果を照合できる。取得中の探索と複数台の切り替えは実機未検証。
 
+接続直前に D3XX が同じ空でないシリアル番号を複数返した場合は、誤接続を防ぐため `Error::Disconnected` を返す。対象の一台だけを残して再列挙する。
+
 Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](README.md#linuxexperimental) が必要になる。非同期読み取りを一件ずつ回収し、初期化は一度だけ試みる。転送が映像と PCM の境界で止まるかは未確認。抜線などで D3XX が戻らない場合は終了処理も待ち続ける。
 
 | 検査環境 | D3XX | 検査範囲 |

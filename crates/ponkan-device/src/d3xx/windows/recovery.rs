@@ -81,9 +81,11 @@ pub(super) fn connect<T>(
     mut scan: impl FnMut() -> Result<Inventory>,
     mut initialize: impl FnMut() -> Result<T>,
 ) -> Result<T> {
-    if !initial.available.iter().any(|item| item.matches(target)) {
-        return Err(Error::Disconnected);
-    }
+    crate::d3xx::check_target(
+        target,
+        &initial.available,
+        initial.excluded.contains(&target.serial),
+    )?;
     let unique = initial.presence(target) == Presence::Unique;
     // initialize owns the first handle. Its Drop finishes before the window starts.
     let first = match initialize() {
@@ -249,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn no_polling_for_other_errors_or_anonymous_and_ambiguous_targets() {
+    fn no_polling_for_other_errors_or_anonymous_targets() {
         for error in [
             Error::D3xx {
                 function: "FT_ControlTransfer",
@@ -282,31 +284,35 @@ mod tests {
             );
             assert!(result.is_err());
         }
-        for serial in ["", "one"] {
-            let mut initial = Inventory {
-                available: vec![board(serial)],
+        let result: Result<()> = connect(
+            &board(""),
+            Inventory {
+                available: vec![board("")],
                 ..Inventory::default()
-            };
-            if !serial.is_empty() {
-                initial.available.push(board(serial));
-            }
+            },
+            &AtomicBool::new(false),
+            || panic!("unexpected scan"),
+            || Err(write_error()),
+        );
+        assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+    }
+
+    #[test]
+    fn missing_or_duplicate_serial_prevents_first_open() {
+        let mut duplicate = visible();
+        duplicate.available.push(board("one"));
+        let mut excluded = visible();
+        excluded.excluded.push(c"one".into());
+        for initial in [Inventory::default(), duplicate, excluded] {
             let result: Result<()> = connect(
-                &board(serial),
+                &board("one"),
                 initial,
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
-                || Err(write_error()),
+                || panic!("unexpected open"),
             );
-            assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+            assert!(matches!(result, Err(Error::Disconnected)));
         }
-        let result: Result<()> = connect(
-            &board("one"),
-            Inventory::default(),
-            &AtomicBool::new(false),
-            || panic!("unexpected scan"),
-            || panic!("unexpected open"),
-        );
-        assert!(matches!(result, Err(Error::Disconnected)));
     }
 
     #[test]

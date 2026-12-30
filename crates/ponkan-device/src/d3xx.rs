@@ -143,6 +143,22 @@ fn status(code: Status, function: &'static str) -> Result<()> {
 pub(super) static LOAD_ATTEMPTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+// FT_Create takes only the serial, so even a filtered-out row can make it ambiguous.
+fn check_target(
+    target: &DeviceInfo,
+    available: &[DeviceInfo],
+    serial_excluded: bool,
+) -> Result<()> {
+    let found = if target.serial.is_empty() {
+        available.iter().any(|item| item.matches(target))
+    } else {
+        !serial_excluded
+            && DeviceInfo::unique_by_serial(available, target.serial())
+                .is_some_and(|item| item.matches(target))
+    };
+    found.then_some(()).ok_or(Error::Disconnected)
+}
+
 impl Api {
     pub(super) fn load() -> Result<Self> {
         #[cfg(test)]
@@ -178,7 +194,7 @@ impl Api {
         self.scan(|_, _| {})
     }
 
-    // Windows recovery also needs the rows omitted from the public list.
+    // Connection checks also need the rows omitted from the public list.
     fn scan(&self, mut excluded: impl FnMut(u32, Entry<'_>)) -> Result<Vec<DeviceInfo>> {
         let mut count = 0;
         // SAFETY: count points to a live writable DWORD and self keeps the module loaded.
@@ -397,6 +413,24 @@ impl StringDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::board;
+
+    #[test]
+    fn target_checks_the_serial_before_product_and_preserves_anonymous_selection() {
+        let target = board(c"A");
+        let mut other = board(c"A");
+        other.product = "N3DSXL.2";
+        assert!(matches!(
+            check_target(&target, &[board(c"A"), other], false),
+            Err(Error::Disconnected)
+        ));
+        let mut moved = board(c"A");
+        moved.index += 1;
+        check_target(&target, &[moved, board(c"B")], false).unwrap();
+        let mut anonymous = board(c"");
+        anonymous.index += 1;
+        check_target(&board(c""), &[anonymous, board(c"")], true).unwrap();
+    }
 
     #[test]
     fn write_failure_aborts_once_and_keeps_the_command_error() {

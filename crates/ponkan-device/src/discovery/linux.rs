@@ -1,6 +1,6 @@
 use super::DiscoveredDevice;
 use crate::VID;
-use std::{fs, io, path::Path};
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 pub(super) fn scan() -> io::Result<Vec<DiscoveredDevice>> {
     scan_dir(Path::new("/sys/bus/usb/devices"))
@@ -25,19 +25,45 @@ fn scan_dir(root: &Path) -> io::Result<Vec<DiscoveredDevice>> {
 }
 
 fn read_device(path: &Path) -> Option<DiscoveredDevice> {
-    let read = |key: &str| {
+    let inode = fs::metadata(path).ok()?.ino();
+    let candidate = read_attributes(|key| {
         let mut bytes = fs::read(path.join(key)).ok()?;
         if bytes.last() == Some(&b'\n') {
             bytes.pop();
         }
         Some(bytes)
-    };
+    })?;
+    // A different device may already occupy the same USB port.
+    (fs::metadata(path).ok()?.ino() == inode).then_some(candidate)
+}
+
+fn read_attributes(read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<DiscoveredDevice> {
     let hex = |key| u16::from_str_radix(std::str::from_utf8(&read(key)?).ok()?, 16).ok();
     let vid = hex("idVendor")?;
     if vid != VID {
         return None;
     }
-    DiscoveredDevice::new(vid, hex("idProduct")?, &read("product")?, read("serial"))
+    let pid = hex("idProduct")?;
+    // Read a required attribute last: a missing serial can also mean unplug.
+    let serial = read("serial");
+    DiscoveredDevice::new(vid, pid, &read("product")?, serial)
+}
+
+#[test]
+fn unplug_during_serial_lookup_is_not_an_anonymous_board() {
+    let present = std::cell::Cell::new(true);
+    let found = read_attributes(|key| match key {
+        "idVendor" => Some(b"0403".to_vec()),
+        "idProduct" => Some(b"601e".to_vec()),
+        "serial" => {
+            present.set(false);
+            None
+        }
+        "product" if present.get() => Some(b"N3DSXL".to_vec()),
+        _ => None,
+    });
+    assert!(!present.get());
+    assert!(found.is_none());
 }
 
 #[test]

@@ -86,22 +86,25 @@ fn read_device(item: &[u16]) -> Option<DiscoveredDevice> {
     {
         return None;
     }
+    read_properties(pid, suffix, |key, kind, buf| property(dev, key, kind, buf))
+}
+
+fn read_properties(
+    pid: u16,
+    suffix: &str,
+    mut read: impl FnMut(&DEVPROPKEY, u32, &mut [u16]) -> Option<usize>,
+) -> Option<DiscoveredDevice> {
+    let mut caps = [0u16; 2];
+    let unique = read(&DEVPKEY_Device_Capabilities, DEVPROP_TYPE_UINT32, &mut caps) == Some(2)
+        && u32::from(caps[0]) & CM_DEVCAP_UNIQUEID != 0;
+    // A failed capabilities query may mean removal. Require the product afterwards.
     let mut buf = [0u16; 256];
-    let len = property(
-        dev,
+    let len = read(
         &DEVPKEY_Device_BusReportedDeviceDesc,
         DEVPROP_TYPE_STRING,
         &mut buf,
     )?;
     let product = String::from_utf16(buf.get(..len)?.strip_suffix(&[0])?).ok()?;
-    let mut caps = [0u16; 2];
-    let unique = property(
-        dev,
-        &DEVPKEY_Device_Capabilities,
-        DEVPROP_TYPE_UINT32,
-        &mut caps,
-    ) == Some(2)
-        && u32::from(caps[0]) & CM_DEVCAP_UNIQUEID != 0;
     // A port-derived instance ID is not a board serial number.
     DiscoveredDevice::new(
         VID,
@@ -119,6 +122,30 @@ fn property(dev: u32, key: &DEVPROPKEY, kind: u32, buf: &mut [u16]) -> Option<us
         CM_Get_DevNode_PropertyW(dev, key, &mut ty, buf.as_mut_ptr().cast(), &mut bytes, 0)
     };
     (status == CR_SUCCESS && ty == kind && bytes.is_multiple_of(2)).then_some(bytes as usize / 2)
+}
+
+#[test]
+fn missing_capabilities_are_tolerated_only_if_the_product_is_still_present() {
+    for unplug in [false, true] {
+        let mut present = true;
+        let found = read_properties(0x601e, "port", |_, kind, buf| match kind {
+            DEVPROP_TYPE_UINT32 => {
+                present = !unplug;
+                None
+            }
+            DEVPROP_TYPE_STRING if present => {
+                let product: Vec<_> = "N3DSXL\0".encode_utf16().collect();
+                buf[..product.len()].copy_from_slice(&product);
+                Some(product.len())
+            }
+            _ => None,
+        });
+        if unplug {
+            assert!(found.is_none());
+        } else {
+            assert!(found.unwrap().serial().is_none());
+        }
+    }
 }
 
 #[test]
