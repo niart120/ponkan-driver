@@ -16,7 +16,7 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 pub(crate) const LIBRARY_NAME: &str = "FTD3XXWU.dll";
 pub(super) const WRITE: &str = "FT_WritePipe";
 // FT_SetStreamPipe takes BOOLEAN, unlike the BOOL in FT_GetOverlappedResult.
-pub(super) type Bool = u8;
+pub(super) type StreamFlag = u8;
 pub(super) type Handles = super::HandleOps;
 type PipeIo =
     unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut OVERLAPPED) -> Status;
@@ -56,35 +56,29 @@ impl Io {
 }
 
 impl Api {
-    pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        recovery::connect(
-            candidate,
-            self.inventory()?,
-            stop,
-            || self.inventory(),
-            || {
-                let mut device = self.open_checked(candidate, stop)?;
-                device.timeout(INPUT, 200)?;
-                device.timeout(OUTPUT, 200)?;
-                device.initialize(stop)?;
-                device.timeout(INPUT, 200)?;
-                Ok(device)
-            },
-        )
+    fn open_initialized(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        let mut device = self.open_checked(candidate, stop)?;
+        device.set_pipe_timeout(INPUT)?;
+        device.set_pipe_timeout(OUTPUT)?;
+        device.initialize(stop)?;
+        device.set_pipe_timeout(INPUT)?;
+        Ok(device)
     }
 }
 
 impl Device<'_> {
-    fn timeout(&self, pipe: u8, millis: u32) -> Result<()> {
+    fn set_pipe_timeout(&self, pipe: u8) -> Result<()> {
+        const TIMEOUT_MS: u32 = 200;
         // SAFETY: handle is live, pipe is a fixed endpoint, timeout is nonzero.
         status(
-            unsafe { (self.api.io.timeout)(self.handle, pipe, millis) },
+            unsafe { (self.api.io.timeout)(self.handle, pipe, TIMEOUT_MS) },
             "FT_SetPipeTimeout",
         )
     }
 
     pub(super) fn write(&self, data: &[u8]) -> Result<()> {
         let mut written = 0;
+        let length = u32::try_from(data.len()).map_err(|_| Error::InvalidResponse)?;
         // SAFETY: FT_WritePipe only reads its input. Null OVERLAPPED selects a synchronous
         // transfer; data and written stay valid for the entire call. Commands fit in ULONG.
         let result = unsafe {
@@ -92,7 +86,7 @@ impl Device<'_> {
                 self.handle,
                 OUTPUT,
                 data.as_ptr().cast_mut(),
-                data.len() as u32,
+                length,
                 &mut written,
                 ptr::null_mut(),
             )
@@ -129,7 +123,7 @@ mod tests {
 
     #[test]
     fn windows_sdk_layout() {
-        assert_eq!(size_of::<Bool>(), 1);
+        assert_eq!(size_of::<StreamFlag>(), 1);
         assert_eq!((size_of::<OVERLAPPED>(), align_of::<OVERLAPPED>()), (32, 8));
         assert_eq!(std::mem::offset_of!(OVERLAPPED, hEvent), 24);
     }

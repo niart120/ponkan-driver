@@ -20,8 +20,8 @@ use linux as platform;
 
 use crate::{DeviceInfo, Error, PRODUCTS, Result, VID, supported_product};
 use libloading::Library;
-use platform::Bool;
 pub(super) use platform::LIBRARY_NAME;
+use platform::StreamFlag;
 use ponkan_core::protocol::TRANSFER_BYTES;
 
 const INPUT: u8 = 0x82;
@@ -125,7 +125,7 @@ pub(super) struct Api {
     string: unsafe extern "system" fn(Handle, u8, *mut StringDescriptor) -> Status,
     control: firmware::ControlTransfer,
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
-    stream: unsafe extern "system" fn(Handle, Bool, Bool, u8, u32) -> Status,
+    stream: unsafe extern "system" fn(Handle, StreamFlag, StreamFlag, u8, u32) -> Status,
     io: platform::Io,
     _library: Library,
 }

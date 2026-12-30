@@ -7,7 +7,8 @@ use super::{
 
 pub(crate) const LIBRARY_NAME: &str = "libftd3xx.so";
 pub(super) const WRITE: &str = "FT_WritePipeEx";
-pub(super) type Bool = u32;
+type Bool = u32;
+pub(super) type StreamFlag = Bool;
 
 const FIFO: u8 = 0;
 const TIMEOUT_MS: u32 = 200;

@@ -1,9 +1,9 @@
 //! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
-use crate::d3xx::{Api, AtomicBool, DeviceInfo, Duration, Entry, Error, Ordering, Result};
+use crate::d3xx::{Api, AtomicBool, Device, DeviceInfo, Duration, Entry, Error, Ordering, Result};
 use std::{ffi::CString, time::Instant};
 
 #[derive(Default)]
-pub(super) struct Inventory {
+struct Inventory {
     available: Vec<DeviceInfo>,
     excluded: Vec<CString>,
     only_blank_busy: bool,
@@ -11,7 +11,17 @@ pub(super) struct Inventory {
 }
 
 impl Api {
-    pub(super) fn inventory(&self) -> Result<Inventory> {
+    pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        connect(
+            candidate,
+            self.inventory()?,
+            stop,
+            || self.inventory(),
+            || self.open_initialized(candidate, stop),
+        )
+    }
+
+    fn inventory(&self) -> Result<Inventory> {
         let mut found = Inventory::default();
         found.available = self.scan(|count, entry| found.exclude(count, entry))?;
         Ok(found)
@@ -74,7 +84,21 @@ impl Inventory {
     }
 }
 
-pub(super) fn connect<T>(
+// These statuses only warrant checking for disappearance. Neither proves a disconnect.
+fn should_check_removal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::D3xx {
+            function: super::WRITE,
+            code: 32, // FT_OTHER_ERROR
+        } | Error::D3xx {
+            function: "FT_Create",
+            code: 3, // FT_DEVICE_NOT_OPENED
+        }
+    )
+}
+
+fn connect<T>(
     target: &DeviceInfo,
     initial: Inventory,
     stop: &AtomicBool,
@@ -86,22 +110,15 @@ pub(super) fn connect<T>(
         &initial.available,
         initial.excluded.contains(&target.serial),
     )?;
-    let unique = initial.presence(target) == Presence::Unique;
     // initialize owns the first handle. Its Drop finishes before the window starts.
     let first = match initialize() {
-        Err(
-            e @ Error::D3xx {
-                function: "FT_WritePipe",
-                code: 32,
-            }
-            | e @ Error::D3xx {
-                function: "FT_Create",
-                code: 3,
-            },
-        ) if unique => e,
+        Err(e) if should_check_removal(&e) => e,
         result => return result,
     };
     let start = Instant::now();
+    if initial.presence(target) != Presence::Unique {
+        return Err(first);
+    }
     let remaining = || {
         if stop.load(Ordering::Acquire) {
             Duration::ZERO
@@ -251,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn no_polling_for_other_errors_or_anonymous_targets() {
+    fn no_polling_for_other_errors_or_uncertain_identity() {
         for error in [
             Error::D3xx {
                 function: "FT_ControlTransfer",
@@ -284,17 +301,23 @@ mod tests {
             );
             assert!(result.is_err());
         }
-        let result: Result<()> = connect(
-            &board(""),
-            Inventory {
-                available: vec![board("")],
-                ..Inventory::default()
-            },
-            &AtomicBool::new(false),
-            || panic!("unexpected scan"),
-            || Err(write_error()),
-        );
-        assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+        let anonymous = Inventory {
+            available: vec![board("")],
+            ..Inventory::default()
+        };
+        // A busy row with no identity permits the first open but rules out a retry.
+        let mut unknown_busy = visible();
+        unknown_busy.excluded.push(CString::default());
+        for (target, initial) in [(board(""), anonymous), (board("one"), unknown_busy)] {
+            let result: Result<()> = connect(
+                &target,
+                initial,
+                &AtomicBool::new(false),
+                || panic!("unexpected scan"),
+                || Err(write_error()),
+            );
+            assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+        }
     }
 
     #[test]
