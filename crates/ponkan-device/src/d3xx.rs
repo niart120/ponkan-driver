@@ -18,15 +18,12 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-use crate::{DeviceInfo, Error, Result};
+use crate::{DeviceInfo, Error, PRODUCTS, Result, VID, supported_product};
 use libloading::Library;
 use platform::Bool;
 pub(super) use platform::LIBRARY_NAME;
 use ponkan_core::protocol::TRANSFER_BYTES;
 
-const PRODUCTS: [&str; 2] = ["N3DSXL", "N3DSXL.2"];
-
-const VID: u16 = 0x0403;
 const INPUT: u8 = 0x82;
 const OUTPUT: u8 = 0x02;
 const SPI_ON: &[u8] = &[0x40, 0x80, 0, 0];
@@ -217,8 +214,7 @@ impl Api {
                 serial: CStr::from_bytes_until_nul(&serial).map_err(|_| Error::InvalidResponse)?,
             };
             if entry.flags & 1 == 0
-                && entry.id >> 16 == u32::from(VID)
-                && let Some(product) = PRODUCTS.into_iter().find(|p| p.as_bytes() == entry.name)
+                && let Some(product) = supported_product((entry.id >> 16) as u16, entry.name)
             {
                 found.push(DeviceInfo {
                     index,

@@ -2,6 +2,8 @@
 
 採用。[ADR 0009](0009-initialization-timeout.md) の機器別の予約と [ADR 0016](0016-linux-session-and-read.md) の Linux 固有の排他を、両 OS 共通の予約に置き換える。読み取り方式と初期化時の再試行条件は変えない。
 
+この ADR の列挙は D3XX を使う `enumerate()` を指す。[ADR 0018](0018-device-discovery.md) で追加する OS による探索 `discover()` は排他の対象外とする。
+
 ## 背景
 
 Windows では同じ機器への重複接続だけを拒否していた。Linux では再列挙が使用中のハンドルに影響するおそれがあり、取得中の列挙や別の機器への接続も拒否していた。競合と機器の消失がともに `Error::Disconnected` になると、利用側は機器を探し直すべきか、進行中の処理を終えるべきかを判別できない。

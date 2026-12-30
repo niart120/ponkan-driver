@@ -8,6 +8,8 @@ glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimenta
 
 **Windows での互換性に影響する変更**として、両 OS の同時接続を 1 プロセス 1 台に統一した。接続中に機器を切り替える場合は、先に `disconnect()` を呼んでから列挙する。同じ `ponkan-device` 内で列挙や接続が競合すると、取得中や後始末中も含めて直ちに `Error::Busy` を返す。接続時に対象が見つからない場合は引き続き `Error::Disconnected` を返す。
 
+接続中も D3XX を使わずに候補を探せる `discover()` を追加した。OS の一覧を取得できない場合は `Error::Discovery` を返す。切断後は `DiscoveredDevice::find_in()` で候補と最新の列挙結果を照合できる。取得中の探索と複数台の切り替えは実機未検証。
+
 Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](README.md#linuxexperimental) が必要になる。非同期読み取りを一件ずつ回収し、初期化は一度だけ試みる。転送が映像と PCM の境界で止まるかは未確認。抜線などで D3XX が戻らない場合は終了処理も待ち続ける。
 
 | 検査環境 | D3XX | 検査範囲 |

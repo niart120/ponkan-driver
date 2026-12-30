@@ -65,10 +65,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 接続とエラー処理
 
-0.2 系では Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台です。機器を切り替えるときは、先に `disconnect()` を呼んでから再列挙してください。列挙結果の `DeviceInfo` は複数保持できます。
+0.2 系では Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台です。接続中も `discover()` で切り替え先を探せます。OS が認識した候補には使用中の機器も含まれます。探索には D3XX は不要です。
+
+切り替えるときは `disconnect()` の完了後に `enumerate()` を呼び、選んだ候補の `find_in(&devices)` に列挙結果全体を渡してください。シリアル番号の欠落や重複などで照合できない場合は `None` が返るので、最新の一覧から接続先を選び直してください。
 
 | 状況 | ライブラリの動作と利用側の対応 |
 |---|---|
+| 機器の探索 | OS の USB 一覧を取得できない場合は `Error::Discovery` を返します。探索に成功して候補がなければ空の一覧を返します。 |
 | 列挙や接続の競合 | 同じ `ponkan-device` 内で列挙・接続準備・取得・後始末の最中に `enumerate()` や `connect()` を呼ぶと、対象機器を問わず直ちに `Error::Busy` を返します。接続時に対象が見つからない場合は `Error::Disconnected` を返します。 |
 | 初期化中の一時消失 | Windows は[再試行の条件](docs/decisions/0008-initialization-recovery.md)を満たす場合に限り、後始末から 2 秒以内に一度だけ再試行を開始します。Linux は初回の失敗を返します。 |
 | 接続のタイムアウト | `connect()` は取得スレッド起動後、再試行を含めて最長 4 秒間、準備完了を待ちます。`Error::Timeout("connect")` が返っても、後始末が終わるまで新たな列挙と接続は `Error::Busy` になります。ドライバーが復帰しなければアプリの再起動が必要になる場合があります。 |
@@ -106,10 +109,12 @@ cargo test --locked -p ponkan-device real_library_without_board -- --ignored --n
 このリポジトリのサンプルを使って実機との疎通を確認できます。
 
 ```powershell
+cargo run --release --locked --example discover
 cargo run --release --locked --example capture -- 0
 cargo run --release --locked --example check_stream -- 3600
 ```
 
+- [discover](crates/ponkan-device/examples/discover.rs) は機器を開かずに候補を表示します。表示順は接続用の番号に対応しません。
 - [capture](crates/ponkan-device/examples/capture.rs): 使用可能な機器を一覧表示し、指定した番号（先頭は `0`）の機器から 1 フレーム取得します。
 - [check_stream](crates/ponkan-device/examples/check_stream.rs): 先頭の機器で連続取得と再接続を行い、時刻の順序・映像・音声の統計を表示します（ファイルへの保存は行いません）。
 

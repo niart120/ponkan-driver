@@ -4,8 +4,8 @@
 //! Windows 11 x64 と Linux（glibc の x86_64・Arm64）を対象とする。
 //! Linux は Experimental。実機での取得、終了、再接続は未検証。
 //!
-//! 同時接続は 1 プロセス 1 台。接続中に別の機器を探す場合は、
-//! 先に [Device::disconnect] で接続を終了する。
+//! 同時接続は 1 プロセス 1 台。接続中も [discover] で切り替え先を探せる。
+//! [Device::disconnect] の完了後に [enumerate] で接続先を確認する。
 #![warn(missing_docs)]
 
 #[cfg(not(any(
@@ -21,6 +21,8 @@ compile_error!("ponkan-device supports Windows x64 or Linux GNU on x86_64 and aa
 
 mod clock;
 mod d3xx;
+mod discovery;
+pub use discovery::{DiscoveredDevice, discover};
 use ponkan_core::protocol::{
     MAX_STEREO_FRAMES, MAX_VALID_BYTES, Packet, TRANSFER_BYTES, VIDEO_BYTES,
 };
@@ -42,10 +44,23 @@ use std::{
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// 機器の列挙、初期化、取得の失敗。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const VID: u16 = 0x0403;
+const PRODUCTS: [&str; 2] = ["N3DSXL", "N3DSXL.2"];
+
+fn supported_product(vid: u16, name: &[u8]) -> Option<&'static str> {
+    PRODUCTS
+        .into_iter()
+        .find(|p| vid == VID && p.as_bytes() == name)
+}
+
+/// 機器の探索、列挙、初期化、取得の失敗。
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// OS の USB 機器一覧を取得できない。
+    #[error("USB discovery: {0}")]
+    Discovery(#[source] std::io::Error),
     /// D3XX ライブラリまたは必須の関数を読み込めない。
     #[error("{name}: {0}", name = d3xx::LIBRARY_NAME)]
     Library(#[source] libloading::Error),
@@ -136,15 +151,27 @@ impl DeviceInfo {
     /// 取得スレッドの起動後、4 秒以内に準備が完了しなければ [Error::Timeout] を返す。
     /// 後始末が終わるまで、新たな列挙と接続は [Error::Busy] になる。
     pub fn connect(&self) -> Result<Device> {
+        self.connect_with(CONNECT_TIMEOUT, |selected, pipe| {
+            let api = d3xx::Api::load()?;
+            let device = api.connect(selected, &pipe.stop)?;
+            pipe.receive(|buf| device.read_transfer(buf))
+        })
+    }
+
+    fn connect_with(
+        &self,
+        limit: Duration,
+        run: impl FnOnce(&Self, Pipe) -> Result<()> + Send + 'static,
+    ) -> Result<Device> {
         let reservation = Reservation::acquire()?;
         let selected = Self {
             serial: self.serial.clone(),
             ..*self
         };
-        Device::start(reservation, move |pipe| {
-            let api = d3xx::Api::load()?;
-            let device = api.connect(&selected, &pipe.stop)?;
-            pipe.receive(|buf| device.read_transfer(buf))
+        Device::spawn_worker(limit, move |pipe| {
+            // Keep the reservation through driver cleanup, even if the caller timed out.
+            let _reservation = reservation;
+            run(&selected, pipe)
         })
     }
 }
@@ -172,6 +199,7 @@ impl Drop for Reservation {
 
 /// 使用中の機器を除く対応ボードを列挙する。該当機器がなければ空になる。
 /// 返された [DeviceInfo] を保持しても、次の列挙や接続を妨げない。
+/// 接続を維持したまま候補を確認するには [discover] を使う。
 ///
 /// # Errors
 /// 別の列挙や接続が進行中なら、取得中や後始末中も含め、待機せずに [Error::Busy] を返す。
@@ -259,18 +287,7 @@ pub struct Device {
 }
 
 impl Device {
-    fn start(
-        reservation: Reservation,
-        run: impl FnOnce(Pipe) -> Result<()> + Send + 'static,
-    ) -> Result<Self> {
-        Self::start_with_limit(Duration::from_secs(4), move |pipe| {
-            // Keep the reservation through driver cleanup, even if the caller timed out.
-            let _reservation = reservation;
-            run(pipe)
-        })
-    }
-
-    fn start_with_limit(
+    fn spawn_worker(
         limit: Duration,
         run: impl FnOnce(Pipe) -> Result<()> + Send + 'static,
     ) -> Result<Self> {

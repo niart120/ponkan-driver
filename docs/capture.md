@@ -2,11 +2,38 @@
 
 Windows 11 x64 と [Linux の x86_64・Arm64（Experimental）](decisions/0015-linux-experimental.md) で公開 API と一転送の表現を共通にする。Linux は両 CPU とも実機での動作は未検証。
 
-Linux は glibc 環境を対象とし、[アプリのターゲットに合う D3XX 1.1.8](decisions/0015-linux-experimental.md#linux-の呼び出し規約) を実行時に読み込む。以下の Linux の初期化、転送、計時、終了処理は x86_64 と Arm64 で共通とする。
+Linux は glibc 環境を対象とし、列挙と接続の際に [アプリのターゲットに合う D3XX 1.1.8](decisions/0015-linux-experimental.md#linux-の呼び出し規約) を読み込む。Linux の探索、初期化、転送、計時、終了処理は x86_64 と Arm64 で共通とする。
+
+## OS による機器探索
+
+[ADR 0018](decisions/0018-device-discovery.md) に従い、`discover() -> Result<Vec<DiscoveredDevice>>` は呼び出しごとに OS の USB 一覧から候補を取得する。呼び出し元のスレッドで完結し、取得スレッドとの通信、D3XX の読み込み、機器の開閉は行わない。接続中の機器や他プロセスが使用中の機器も、OS から識別できれば含める。
+
+`DiscoveredDevice` は探索時点の識別情報を所有する。`product() -> &str` は製品文字列を返す。`serial() -> Option<&CStr>` は照合用のシリアル番号を返し、空または取得できない場合は `None` とする。D3XX の列挙番号や位置 ID、使用中フラグは持たず、直接接続する操作も提供しない。
+
+### OS ごとの情報取得
+
+`ponkan-device` の非公開モジュール `discovery` に探索を置く。OS ごとの処理は VID/PID、製品文字列、シリアル番号の読み取りまでとする。対応機器の判定は D3XX による列挙と共通にし、VID が `0x0403` で製品文字列が `N3DSXL` または `N3DSXL.2` と完全一致する機器を残す。PID は照合に使う。文字列の前後の空白や大文字・小文字は変換しない。
+
+| OS | 参照する情報 |
+| --- | --- |
+| Windows | `windows-sys` の Configuration Manager API で現在存在する USB 機器を取得する。複合機器は物理機器のノードを使い、`MI_00` などの子を重ねて返さない。製品名には `DEVPKEY_Device_BusReportedDeviceDesc` を使う。`CM_DEVCAP_UNIQUEID` がある場合のみインスタンス ID の末尾を照合候補とし、ポート由来の値をシリアル番号にしない。 |
+| Linux | `std::fs` で `/sys/bus/usb/devices/` の機器ごとに `idVendor`、`idProduct`、`product`、`serial` を読む。ルートハブとインターフェースを除外し、属性の行末の改行だけを取り除く。USB デバイスファイルへのアクセスは不要とする。 |
+
+OS の一覧自体を取得できなければ、原因を保持した `Error::Discovery` を返す。WSL2 などで sysfs の列挙先が存在しない場合もこれに含める。読み取り中に消えた機器や、VID/PID または製品文字列を確認できない機器はその回の候補から除く。シリアル番号だけが欠けた機器や、同じシリアル番号を持つ複数の機器は一覧に残す。
+
+### 機器の切り替え
+
+1. 利用側は機器 A からの取得を続けながら `discover()` で機器 B を探す。切り替えを取りやめる場合は A の接続をそのまま使える。
+2. 切り替える場合は A の `disconnect()` の完了後に `enumerate()` し、選んだ候補 B の `find_in(&devices)` に列挙結果全体を渡す。この照合自体は OS や D3XX を呼び出さない。
+3. 一致した `DeviceInfo` があれば、その参照を使って `connect()` する。接続時の再照合と、開いた後の USB 記述子の確認は省略しない。
+
+`find_in` は空でない同じシリアル番号が探索時の一覧と指定された列挙結果の双方に一件ずつあり、VID/PID と製品文字列も一致するときだけ、列挙結果から借用した `Some(&DeviceInfo)` を返す。探索側の重複は一覧を作る際に判定する。探索順、OS のポート番号、D3XX の列挙番号を相互に読み替えない。
+
+一致しない場合は `None` を返し、利用側が最新の列挙結果から選び直す。シリアル番号がない機器でも、利用側が明示的に選んだ `DeviceInfo` からは従来どおり接続できる。探索を必要としない利用側は `enumerate()` から開始できる。
 
 ## 列挙と接続の排他
 
-[ADR 0017](decisions/0017-device-exclusivity.md) に従い、Windows と Linux で同時接続を 1 プロセス 1 台に制限する。`ponkan-device` の OS 共通部分で、公開の `enumerate()` と `DeviceInfo::connect()` の予約を一つにまとめる。機器別の予約表と Linux 専用の列挙・接続ロックは廃止する。機器の識別情報は接続対象の照合に使う。
+[ADR 0017](decisions/0017-device-exclusivity.md) に従い、Windows と Linux で同時接続を 1 プロセス 1 台に制限する。`ponkan-device` の OS 共通部分で、公開の `enumerate()` と `DeviceInfo::connect()` が一つの予約を共有する。`discover()` は予約を参照せず、探索中も列挙や接続を妨げない。
 
 空きの確認と予約を一つのアトミック操作で行い、取得できなければ D3XX の読み込みやスレッドの起動に進まず、直ちに `Error::Busy` を返す。予約を表す値は複製せず、`Drop` で解除する。
 
@@ -25,7 +52,7 @@ Linux は glibc 環境を対象とし、[アプリのターゲットに合う D3
 
 Windows x64 用の D3XX カーネルドライバーは 1.3.0.10 以上を使う。1.3.0.4 では初期化時の同期読み取りが設定時間を超えて待機する場合がある。[FTDI の変更履歴](https://ftdichip.com/wp-content/uploads/2024/06/FTD3XXDriver_WHQLCertified_v1.3.0.10-ReleaseNotes.pdf)では、1.3.0.8 で読み取りのタイムアウトと入力中断の不具合を、1.3.0.10 で FT_ReadPipeEx の転送順序の不具合を修正している。
 
-D3XX の一覧から VID 0x0403、製品文字列 N3DSXL または N3DSXL.2 で、使用中フラグのない機器を返す。接続時に再列挙し、製品と VID/PID を照合する。シリアル番号があればそれで開く。空なら列挙番号と位置が一致する場合だけ列挙番号で開く。同型機の入れ替えを識別するには固有のシリアル番号が必要になる。
+`enumerate()` は D3XX の一覧から[対応機器の条件](#os-ごとの情報取得)を満たし、使用中フラグのない機器を返す。接続時に再列挙し、製品と VID/PID を照合する。シリアル番号があればそれで開く。空なら列挙番号と位置が一致する場合だけ列挙番号で開く。同型機の入れ替えを識別するには固有のシリアル番号が必要になる。
 
 各初期化では[一つのハンドル](decisions/0007-connection.md)を取得終了まで使う。Linux では開く前に [FIFO 0 の転送設定](decisions/0015-linux-experimental.md#短い転送の扱い)を確認する。USB 記述子の VID/PID と製品文字列を再確認してから、出力 0x02、入力 0x82 を使う。Linux では読み書きに FIFO 番号 0 を渡す。
 
