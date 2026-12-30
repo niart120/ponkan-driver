@@ -6,7 +6,7 @@ glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimenta
 
 0.1 系からは依存指定を `ponkan-device = "0.2"` に変更する。公開 API の呼び出し方と ponkan-core 0.1.0 への依存は変わらない。Windows では従来の非同期初期化と再試行条件を維持する。
 
-Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](README.md#linuxexperimental) が必要になる。同期読み書きを使い、初期化は一度だけ試みる。転送が映像と PCM の境界で止まるかは未確認。抜線などで D3XX が戻らない場合は終了処理も待ち続ける。
+Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](README.md#linuxexperimental) が必要になる。非同期読み取りを一件ずつ回収し、初期化は一度だけ試みる。同じ ponkan-device 内で同時に接続できるのは一台。列挙や接続が競合すると、取得中や後始末中も含めて `Error::Disconnected` を返す。転送が映像と PCM の境界で止まるかは未確認。抜線などで D3XX が戻らない場合は終了処理も待ち続ける。
 
 | 検査環境 | D3XX | 検査範囲 |
 | --- | --- | --- |

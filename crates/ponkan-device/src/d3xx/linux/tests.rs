@@ -1,3 +1,4 @@
+use super::read::{Overlapped, Read};
 use super::*;
 use crate::d3xx::{Api, DeviceDescriptor, DeviceInfo, StringDescriptor, firmware::SetupPacket};
 use std::{
@@ -38,6 +39,7 @@ fn real_library_without_board() -> Result<()> {
             .any(|entry| entry.is_ok_and(|bus| bus.path().is_dir())),
         "no USB bus visible"
     );
+    assert!(crate::enumerate()?.is_empty());
     let api = Api::load()?;
     let mut version = 0;
     // SAFETY: FT_GetLibraryVersion writes one DWORD and api keeps the module loaded.
@@ -50,8 +52,6 @@ fn real_library_without_board() -> Result<()> {
     };
     status(code, "FT_GetLibraryVersion")?;
     println!("FT_GetLibraryVersion = 0x{version:08x}");
-    assert!(crate::enumerate()?.is_empty());
-    let _lock = lock_open_close();
     api.handles.configure()?;
     let mut cfg = TransferConfig {
         size: size_of::<TransferConfig>() as u16,
@@ -72,6 +72,11 @@ struct Fake {
     get_error: Status,
     set_error: Status,
     open_error: Status,
+    submit_status: Option<Status>,
+    completion_count: u32,
+    incomplete: bool,
+    release_status: Status,
+    timeout_error: Status,
     read_status: Status,
     received: u32,
     millis: u32,
@@ -89,8 +94,8 @@ fn record(call: &'static str) {
 
 // Probe without blocking or panicking inside an FFI callback.
 fn record_locked(call: &'static str) {
-    if !matches!(OPEN_CLOSE.try_lock(), Err(TryLockError::WouldBlock)) {
-        record("missing open/close lock");
+    if !matches!(SESSION.try_lock(), Err(TryLockError::WouldBlock)) {
+        record("missing session");
     }
     record(call);
 }
@@ -166,27 +171,59 @@ unsafe extern "system" fn string(_: Handle, index: u8, out: *mut StringDescripto
     0
 }
 
-unsafe extern "C" fn read(
+unsafe extern "C" fn timeout(_: Handle, pipe: u8, millis: u32) -> Status {
+    if pipe != 0x82 || millis == 0 {
+        return 6;
+    }
+    FAKE.with_borrow_mut(|f| {
+        f.millis = millis;
+        f.timeout_error
+    })
+}
+
+unsafe extern "C" fn init(_: Handle, _: *mut Overlapped) -> Status {
+    record("init");
+    0
+}
+
+unsafe extern "C" fn submit(
     _: Handle,
     fifo: u8,
     _: *mut u8,
     len: u32,
-    count: *mut u32,
-    ms: u32,
+    _: *mut u32,
+    _: *mut Overlapped,
 ) -> Status {
     record("read");
     if fifo != 0 {
         return 6;
     }
     FAKE.with_borrow_mut(|f| {
-        f.millis = ms;
-        std::thread::sleep(f.delay);
-        // Start with an empty drain; configuration replies and streaming use the requested fake length.
-        let n = if len == 0x100000 { 0 } else { f.received };
-        // SAFETY: read_fifo provides a writable count. Never write beyond the supplied buffer.
-        unsafe { count.write(n) };
-        f.read_status
+        f.completion_count = if len == 0x100000 { 0 } else { f.received };
+        f.submit_status.unwrap_or(24)
     })
+}
+
+unsafe extern "C" fn result(_: Handle, _: *mut Overlapped, count: *mut u32, wait: u32) -> Status {
+    record("result");
+    if wait != 1 {
+        return 6;
+    }
+    FAKE.with_borrow_mut(|f| {
+        if std::mem::take(&mut f.incomplete) {
+            25
+        } else {
+            std::thread::sleep(f.delay);
+            // SAFETY: read_fifo keeps this output writable through completion.
+            unsafe { count.write(f.completion_count) };
+            f.read_status
+        }
+    })
+}
+
+unsafe extern "C" fn release(_: Handle, _: *mut Overlapped) -> Status {
+    record("release");
+    FAKE.with_borrow(|f| f.release_status)
 }
 
 unsafe extern "C" fn write(
@@ -231,7 +268,7 @@ unsafe extern "system" fn stream(_: Handle, out: u32, input: u32, pipe: u8, len:
 }
 
 unsafe extern "system" fn count(out: *mut u32) -> Status {
-    record("list");
+    record_locked("list");
     // SAFETY: inventory supplies a writable count.
     unsafe { out.write(1) };
     0
@@ -287,8 +324,21 @@ fn api() -> Api {
         control,
         abort,
         stream,
-        io: Io { read, write },
-        _library: libloading::os::unix::Library::this().into(),
+        io: Io {
+            read: Read {
+                timeout,
+                init,
+                submit,
+                result,
+                release,
+            },
+            write,
+        },
+        _library: LoadedLibrary {
+            library: libloading::os::unix::Library::this().into(),
+            // Only the fixture waits for other tests. The public API always uses try_lock.
+            _session: SESSION.lock().unwrap_or_else(|e| e.into_inner()),
+        },
     }
 }
 
@@ -300,6 +350,56 @@ fn board() -> DeviceInfo {
         serial: c"board".into(),
         id: 0x0403601e,
     }
+}
+
+#[test]
+fn live_session_rejects_reenumeration_and_another_connection() -> Result<()> {
+    let api = api();
+    let device = api.open_checked(&board(), &AtomicBool::new(false))?;
+    assert!(matches!(crate::enumerate(), Err(Error::Disconnected)));
+    assert!(matches!(board().connect(), Err(Error::Disconnected)));
+    drop(device);
+    assert!(matches!(crate::enumerate(), Err(Error::Disconnected)));
+    drop(api);
+    Ok(())
+}
+
+#[test]
+fn release_follows_completion_and_only_read_timeouts_can_end_drain() -> Result<()> {
+    let api = api();
+    let stop = AtomicBool::new(false);
+    let device = api.open_checked(&board(), &stop)?;
+    FAKE.with_borrow_mut(|f| {
+        f.calls.clear();
+        f.submit_status = Some(0);
+        f.incomplete = true;
+        f.received = 6;
+    });
+    assert_eq!(device.read_config(&mut [0; 16])?, 6);
+    FAKE.with_borrow_mut(|f| {
+        assert_eq!(f.calls, ["init", "read", "result", "result", "release"]);
+        f.calls.clear();
+        f.submit_status = Some(4);
+    });
+    assert!(matches!(
+        device.read_config(&mut [0; 16]),
+        Err(Error::D3xx { code: 4, .. })
+    ));
+    FAKE.with_borrow_mut(|f| {
+        assert_eq!(f.calls, ["init", "read", "release", "abort in"]);
+        f.submit_status = None;
+        f.release_status = 19;
+    });
+    assert!(matches!(
+        device.drain(&stop, Instant::now()),
+        Err(Error::Timeout("FT_ReleaseOverlapped"))
+    ));
+    FAKE.with_borrow_mut(|f| f.timeout_error = 19);
+    assert!(matches!(
+        device.drain(&stop, Instant::now()),
+        Err(Error::Timeout("FT_SetPipeTimeout"))
+    ));
+    Ok(())
 }
 
 #[test]
@@ -436,10 +536,19 @@ fn fifo_transfers_and_endpoint_cleanup() -> Result<()> {
                 "write",
                 "write",
                 "abort out",
+                "init",
                 "read",
+                "result",
+                "release",
                 "stream",
+                "init",
                 "read",
+                "result",
+                "release",
+                "init",
                 "read",
+                "result",
+                "release",
                 "abort in",
                 "close"
             ]
@@ -465,11 +574,11 @@ fn only_drain_accepts_a_driver_timeout_after_successful_abort() -> Result<()> {
     ));
     assert!(matches!(
         device.read_config(&mut [0; 16]),
-        Err(Error::Timeout("FT_ReadPipeEx"))
+        Err(Error::Timeout("FT_GetOverlappedResult"))
     ));
     assert!(matches!(
         device.read_transfer(&mut [0; 16]),
-        Err(Error::Timeout("FT_ReadPipeEx"))
+        Err(Error::Timeout("FT_GetOverlappedResult"))
     ));
     Ok(())
 }

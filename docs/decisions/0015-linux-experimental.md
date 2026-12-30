@@ -1,5 +1,7 @@
 # ADR 0015　Linux の x86_64 と Arm64 を Experimental として扱う
 
+読み取りと排他制御の決定は [ADR 0016](0016-linux-session-and-read.md) で変更した。以下の同期読み取りと開閉時だけの排他は当初の設計である。
+
 設計を採用。glibc を使う Linux の x86_64 と Arm64（AArch64）を対象とする。両方とも Linux 実機での映像・音声取得、終了、再接続は未検証。[初回公開条件](../requirements.md#linux-experimental-の初回公開条件)を満たせば、実機試験に先立って ponkan-device を配布できる。WSL2 は検査環境の一つとし、ライブラリは USB/IP の接続や再接続を操作しない。
 
 ## 共通にする処理

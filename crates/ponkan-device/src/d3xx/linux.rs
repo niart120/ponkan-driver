@@ -1,9 +1,10 @@
-//! Linux 版 D3XX 1.1.8 の同期転送。Ex 版はエンドポイントではなく FIFO 番号を取る。
+//! Linux 版 D3XX 1.1.8。読み書きには FIFO 番号、タイムアウトと中断にはエンドポイントを使う。
+mod read;
 use super::{
     Api, AtomicBool, Device, DeviceInfo, Error, Handle, HandleOps, INPUT, Library, OUTPUT, Result,
     Status, check_stop, finish_write, initial::Drain, status,
 };
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 pub(crate) const LIBRARY_NAME: &str = "libftd3xx.so";
 pub(super) const WRITE: &str = "FT_WritePipeEx";
@@ -12,17 +13,36 @@ pub(super) type Bool = u32;
 const FIFO: u8 = 0;
 const TIMEOUT_MS: u32 = 200;
 
-pub(super) fn load_library() -> Result<Library> {
-    // SAFETY: the application must install FTDI's library in a trusted loader search path.
-    unsafe { Library::new(LIBRARY_NAME) }.map_err(Error::Library)
+// Rebuilding the SDK's device list can invalidate an open handle. Never wait
+// for a live Device here: the caller of enumerate may itself own that Device.
+static SESSION: Mutex<()> = Mutex::new(());
+
+pub(super) struct LoadedLibrary {
+    library: Library,
+    // Field order releases the library before allowing the next enumeration.
+    _session: MutexGuard<'static, ()>,
 }
 
-// The last FT_Close resets the process-wide FIFO settings. Hold this only across
-// Get/Set/Create or Close, never while streaming or joining a worker.
-static OPEN_CLOSE: Mutex<()> = Mutex::new(());
+impl std::ops::Deref for LoadedLibrary {
+    type Target = Library;
 
-fn lock_open_close() -> MutexGuard<'static, ()> {
-    OPEN_CLOSE.lock().unwrap_or_else(|e| e.into_inner())
+    fn deref(&self) -> &Library {
+        &self.library
+    }
+}
+
+pub(super) fn load_library() -> Result<LoadedLibrary> {
+    let session = match SESSION.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Err(Error::Disconnected),
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    // SAFETY: the application must install FTDI's library in a trusted loader search path.
+    let library = unsafe { Library::new(LIBRARY_NAME) }.map_err(Error::Library)?;
+    Ok(LoadedLibrary {
+        library,
+        _session: session,
+    })
 }
 
 #[repr(C)]
@@ -69,17 +89,14 @@ impl Handles {
     }
 
     pub(super) fn open(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Handle> {
-        let _guard = lock_open_close();
         check_stop(stop)?;
         self.configure()?;
-        // The final stop check and FT_Create run under the same lock. Descriptor
-        // verification runs after return and can close a rejected device.
+        // HandleOps checks stop again before FT_Create.
         self.raw.open(candidate, stop)
     }
 
     // SAFETY: the caller must own this live handle with no outstanding transfers.
     pub(super) unsafe fn close(&self, handle: Handle) {
-        let _guard = lock_open_close();
         // SAFETY: the caller relinquishes the handle exactly once.
         unsafe { self.raw.close(handle) };
     }
@@ -94,7 +111,7 @@ impl Handles {
         status(code, "FT_GetTransferParams")?;
         if config.stop_on_underrun == 0 {
             config.stop_on_underrun = 1;
-            // SAFETY: same initialized struct and FIFO, before FT_Create under the open lock.
+            // SAFETY: same initialized struct and FIFO, before FT_Create in this session.
             let code = unsafe { (self.set)(&mut config, FIFO.into()) };
             status(code, "FT_SetTransferParams")?;
         }
@@ -103,17 +120,17 @@ impl Handles {
 }
 
 pub(super) struct Io {
-    read: Transfer,
+    read: read::Read,
     write: Transfer,
 }
 
 impl Io {
     pub(super) fn load(lib: &Library) -> Result<Self> {
-        // SAFETY: Linux ftd3xx.h uses DWORD timeouts, not OVERLAPPED pointers.
+        // SAFETY: Linux FT_WritePipeEx takes a DWORD timeout.
         // The enclosing Api owns the library for the lifetime of these symbols.
         unsafe {
             Ok(Self {
-                read: *lib.get(b"FT_ReadPipeEx\0").map_err(Error::Library)?,
+                read: read::Read::load(lib)?,
                 write: *lib.get(b"FT_WritePipeEx\0").map_err(Error::Library)?,
             })
         }
@@ -127,6 +144,7 @@ impl Api {
         }
         let mut device = self.open_checked(candidate, stop)?;
         device.initialize(stop)?;
+        device.set_read_timeout(TIMEOUT_MS)?;
         Ok(device)
     }
 }
@@ -149,30 +167,8 @@ impl Device<'_> {
         finish_write(code, written, data.len(), || self.abort(OUTPUT))
     }
 
-    fn read_fifo(&self, buffer: &mut [u8], millis: u32) -> Result<usize> {
-        let mut received = 0;
-        let length = u32::try_from(buffer.len()).map_err(|_| Error::InvalidResponse)?;
-        // SAFETY: the worker owns the live handle and both writable outputs exclusively.
-        // The synchronous transfer is bounded by length and finishes before either is reused.
-        let code = unsafe {
-            (self.api.io.read)(
-                self.handle,
-                FIFO,
-                buffer.as_mut_ptr(),
-                length,
-                &mut received,
-                millis,
-            )
-        };
-        status(code, "FT_ReadPipeEx")?;
-        if received > length {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(received as usize)
-    }
-
     pub(crate) fn read_transfer(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.read_fifo(buffer, TIMEOUT_MS)
+        self.read_fifo(buffer, None)
     }
 
     pub(super) fn read_initial(
@@ -196,13 +192,15 @@ impl Device<'_> {
             }
             None => TIMEOUT_MS,
         };
-        let result = self.read_fifo(buffer, millis);
+        let result = self
+            .set_read_timeout(millis)
+            .and_then(|()| self.read_fifo(buffer, drain));
         if let Some(drain) = drain {
             if let Err(error) = drain.check() {
                 let _ = self.abort(INPUT);
                 return Err(error);
             }
-            if matches!(result, Ok(0) | Err(Error::Timeout(_))) {
+            if matches!(result, Ok(0)) {
                 let aborted = self.abort(INPUT);
                 drain.check()?;
                 aborted?;

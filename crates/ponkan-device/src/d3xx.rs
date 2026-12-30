@@ -70,8 +70,7 @@ struct Entry<'a> {
     serial: &'a CStr,
 }
 
-// FT_Create and FT_Close have the same ABI on both platforms. Linux wraps
-// this pair to serialize it with changes to the process-wide FIFO settings.
+// FT_Create and FT_Close have the same ABI on both platforms.
 struct HandleOps {
     create: unsafe extern "system" fn(*mut c_void, u32, *mut Handle) -> Status,
     close: unsafe extern "system" fn(Handle) -> Status,
@@ -131,7 +130,7 @@ pub(super) struct Api {
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
     stream: unsafe extern "system" fn(Handle, Bool, Bool, u8, u32) -> Status,
     io: platform::Io,
-    _library: Library,
+    _library: platform::LoadedLibrary,
 }
 
 fn status(code: Status, function: &'static str) -> Result<()> {

@@ -47,6 +47,7 @@ pub enum Error {
     #[error("{name}: {0}", name = d3xx::LIBRARY_NAME)]
     Library(#[source] libloading::Error),
     /// 対象が見つからない、使用中、識別情報が変わった、または切断された。
+    /// Linux では別の列挙や接続が D3XX を使用中の場合も含む。
     #[error("selected device unavailable")]
     Disconnected,
     /// 転送待ちが 1 秒を超えた。再度読み取りを呼べる。
@@ -127,6 +128,7 @@ impl DeviceInfo {
     /// `Timeout("drain")` になる。個別の読み取りは先にタイムアウトすることがある。
     /// 取得スレッドの起動後、4 秒以内に準備が完了しなければ [Error::Timeout] を返す。
     /// 後始末が続いている間、同じ機器への接続は [Error::Disconnected] になる。
+    /// Linux では別の機器への接続や列挙と競合しても [Error::Disconnected] を返す。
     pub fn connect(&self) -> Result<Device> {
         let selected = Reservation::acquire(self)?;
         Device::start(move |pipe| {
@@ -172,6 +174,8 @@ impl Drop for Reservation {
 ///
 /// # Errors
 /// D3XX ライブラリを読み込めない場合や D3XX が機器情報を返せない場合に失敗する。
+/// Linux では同じライブラリで別の列挙や接続が進行中の場合、取得中や後始末中も含め、
+/// 終了を待たずに [Error::Disconnected] を返す。
 pub fn enumerate() -> Result<Vec<DeviceInfo>> {
     d3xx::Api::load()?.list()
 }
@@ -190,7 +194,7 @@ pub fn clock_100ns() -> u64 {
 /// 一回の USB 読み取りから得た画像と音声。次の読み取りまで借用できる。
 #[derive(Debug)]
 pub struct Frame<'a> {
-    /// 同期読み取り成功直後、復号前に [clock_100ns] で採った時刻。
+    /// 読み取り完了を確認した直後、復号前に [clock_100ns] で採った時刻。
     pub captured_at_100ns: u64,
     /// 左上原点、行優先の RGB8 画像。
     pub video: CapturedFrame<'a>,
@@ -241,7 +245,7 @@ impl Pipe {
     }
 }
 
-/// 一つの接続。破棄時に同期読み取りの終了とハンドルの解放を待つ。
+/// 一つの接続。破棄時に読み取りの終了とハンドルの解放を待つ。
 pub struct Device {
     stop: Arc<AtomicBool>,
     free: Option<SyncSender<Vec<u8>>>,
@@ -350,7 +354,7 @@ impl Device {
     }
 
     /// 取得を止めて USB の解放を待つ。破棄時にも同じ処理を行う。
-    /// D3XX の同期呼び出しが戻らない場合は終了までの時間を保証できない。
+    /// D3XX の呼び出しが戻らない場合は終了までの時間を保証できない。
     pub fn disconnect(self) {
         drop(self);
     }

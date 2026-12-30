@@ -18,6 +18,8 @@ Rust アプリケーションから Loopy 製 new 3DS XL ボードの 2D 映像�
 
 接続確立前の一時消失に対する再試行は Windows の [ADR 0008](decisions/0008-initialization-recovery.md) の条件に限る。Linux は初回の失敗を返す。
 
+Linux では [ADR 0016](decisions/0016-linux-session-and-read.md) に従い、同じ ponkan-device 内で列挙と接続は同時に一件までとする。取得中や後始末中の再列挙、別の機器への接続は待機せず `Error::Disconnected` を返す。
+
 ## Linux Experimental の初回公開条件
 
 Linux の実機試験は両 CPU とも初回公開の必須条件から外す。リポジトリと ponkan-device の README、リリースノートに **Experimental・Linux 実機未検証** と明記し、検査した OS、CPU、D3XX の版と検査範囲をターゲットごとに示す。D3XX は同梱せず、ビルドや模擬試験に機器を要求しない。

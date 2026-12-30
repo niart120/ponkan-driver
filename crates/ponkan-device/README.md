@@ -67,7 +67,9 @@ D3XX is loaded at runtime. You can build without it. Close other applications us
 
 Install [FTDI D3XX 1.1.8](https://ftdichip.com/drivers/d3xx-drivers/) for the application target (Linux x64 for x86_64, ARM v8 for Arm64 including 64-bit Raspberry Pi OS). Make `libftd3xx.so` available in a trusted library search path. Grant your user read and write access to the USB device using the supplied `51-ftd3xx.rules` as a reference.
 
-Linux uses synchronous transfers. Frame boundaries and behavior on unplug remain unverified. If D3XX blocks, `disconnect()` and dropping the device can block indefinitely. Compare `clock_100ns()` values only within the same Linux boot and time namespace. Windows host timestamps use a different clock from WSL2.
+Only one enumeration or connection can use the same instance of `ponkan-device` at a time on Linux. Concurrent calls to `enumerate()` or `connect()` return `Error::Disconnected`, including during capture and cleanup. Disconnect before switching boards.
+
+The worker waits for each asynchronous read to complete before submitting the next one. Frame boundaries and behavior on unplug remain unverified. If D3XX blocks, `disconnect()` and dropping the device can block indefinitely. Compare `clock_100ns()` values only within the same Linux boot and time namespace. Windows host timestamps use a different clock from WSL2.
 
 Tests on Ubuntu 24.04 under WSL2 covered simulated transfers and, with an empty USB bus, enumeration and transfer settings. The x86_64 tests used D3XX 1.1.8. Arm64 tests ran under QEMU with the library bundled in [PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/). Comparison with the official ARM v8 1.1.8 package and testing on a Raspberry Pi are pending.
 
