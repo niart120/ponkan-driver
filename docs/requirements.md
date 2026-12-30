@@ -6,8 +6,8 @@ Rust アプリケーションから Loopy 製 new 3DS XL ボードの 2D 映像�
 
 | 対象 | D3XX | 対応範囲 |
 | --- | --- | --- |
-| Windows 11 x64 | WDF ドライバー 1.3.0.10 以上 | 既存の実機試験を含む受け入れ条件を維持する。 |
-| Windows 11 x64 / Arm64（Arm64 は MSVC） | [WinUSB 版 1.4.0.6](decisions/0020-windows-winusb.md) | Experimental。両 CPU とも WinUSB での実機取得・終了・再接続は未検証。 |
+| Windows 11 x64 | [WinUSB 版 1.4.0.6](decisions/0021-windows-winusb-only.md) | 0.3.0 の公開前に WinUSB での実機試験を必須とする。 |
+| Windows 11 Arm64（MSVC） | WinUSB 版 1.4.0.6 | Experimental。実機取得・終了・再接続は未検証。 |
 | Linux x86_64 / Arm64（glibc） | [各 CPU 向けの Linux 版 1.1.8](decisions/0015-linux-experimental.md#linux-の呼び出し規約) | Experimental。両方とも Linux 実機での取得・終了・再接続は未検証。 |
 
 ## 受け入れ条件
@@ -50,13 +50,19 @@ Windows と Linux の同時接続は [1 プロセス 1 台](decisions/0017-devic
 
 両 OS の模擬試験で、同時に予約を試みた場合に一件だけが成功すること、競合した呼び出しが D3XX を呼ばないこと、失敗やタイムアウト後の予約の寿命を確認する。
 
-## Windows WinUSB の検証範囲
+## WinUSB 移行時の公開条件
 
-x64 の既存アプリは WDF 版をそのまま利用できること。WinUSB を使う場合も利用側の Rust コードや公開 API を変えず、[DLL の配置](decisions/0020-windows-winusb.md#dll-の選択)で選択できること。
+Windows では x64 と Arm64 の両方で `FTD3XXWU.dll` だけを使う。旧 `FTD3XX.dll` が同居しても動作が変わらず、旧 DLL しかない場合は `enumerate()` が `Error::Library` を返すこと。`discover()` はどちらの DLL も不要とする。
 
 両 CPU でテストとサンプルをビルドし、公式ヘッダーの型と DLL の必須関数を照合する。Windows Arm64 でのテスト実行、実 DLL での未接続試験、ボードを使う試験はクロスビルドと区別する。未接続試験では探索と列挙が空で成功し、存在しないボードへの接続が `Error::Disconnected` になり、再列挙できることを確認する。
 
-実機試験では共通条件に加え、本体電源 OFF 時の接続、初期化中の入力中断と完了回収、連続取得時の短い転送を調べる。実機未検証で公開する場合は README とリリースノートに Experimental と未検証の範囲を明記する。
+**ponkan-device 0.3.0 の公開には Windows 11 x64 と対象ボードでの WinUSB 実機試験の合格を要する。** WDF での試験、模擬試験、ボード未接続試験では代替できない。使用したボード、ドライバーと DLL の版を記録し、[実機での動作確認](../README.md#実機での動作確認)に沿って次を確認する。
+
+- 探索、列挙、接続に成功し、連続取得で上下画面とステレオ PCM の内容、時刻順、短い転送の扱いが[取得の設計](capture.md)に合う。終了後に再列挙して再取得できる。
+- 本体電源 OFF での接続失敗時に、入力中断後の完了回収と後始末が終わり、電源 ON 後に再接続できる。呼び出し元のタイムアウトだけで合格としない。
+- 取得中に抜線するとエラーが通知され、取得を終了できる。挿し直した後に再列挙、再接続、再取得できる。
+
+Windows Arm64 の実機試験は 0.3.0 の公開条件に含めない。Experimental として x64 と区別し、未検証の範囲を README とリリースノートに明記する。
 
 ## Linux Experimental の初回公開条件
 

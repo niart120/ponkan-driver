@@ -2,13 +2,13 @@
 
 Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 or Linux. The application handles reconnection after capture starts, frame pacing, gap filling, resampling, and streaming.
 
-**Windows WinUSB and Linux support are Experimental.** Capture, shutdown, and reconnection with a physical board remain untested on both x86_64 and Arm64 with these drivers. See the [changelog](https://github.com/niart120/ponkan-driver/blob/main/CHANGELOG.md) for test coverage by platform.
+**Windows Arm64 and Linux (x86_64 and Arm64) support are Experimental.** Capture, shutdown, and reconnection with a physical board remain untested on these targets. See the [changelog](https://github.com/niart120/ponkan-driver/blob/main/CHANGELOG.md) for test coverage by platform.
 
 ## Usage
 
 ```toml
 [dependencies]
-ponkan-device = "0.2"
+ponkan-device = "0.3"
 ```
 
 ```rust
@@ -64,19 +64,14 @@ On Windows, if initialization fails with `FT_WritePipe` status 32 or `FT_Create`
 
 D3XX is loaded at runtime. You can build without it. Close other applications using the board and power on the 3DS before capturing.
 
-### Windows 11 x64 (WDF)
-
-- Install the [FTDI D3XX x64 WDF driver](https://ftdichip.com/drivers/d3xx-drivers/) version 1.3.0.10 or later (check the version in Device Manager).
-- Place an x64 `FTD3XX.dll` beside the executable or in Windows System32. The DLL must support overlapped reads and `FT_ControlTransfer`.
-
-### Windows 11 x64 and Arm64 with WinUSB (Experimental)
+### Windows 11 x64 and Arm64 (WinUSB)
 
 Use the [FTDI WinUSB D3XX 1.4.0.6 package](https://ftdichip.com/drivers/d3xx-drivers/). For Arm64, target `aarch64-pc-windows-msvc`.
 
 1. Install the WinUSB driver from `WU_FTD3XX_Driver` for the board.
 2. Place `FTD3XXWU.dll` beside the executable. Choose the `x64` or `ARM64` folder under `WU_FTD3XXLib/Dynamic` to match the application.
 
-On x64, placing both DLLs beside the executable selects WDF. If neither is present, the application looks for the WDF DLL in System32. Arm64 always uses WinUSB.
+Both architectures load only `FTD3XXWU.dll` from the application directory or System32. If the board uses the WDF driver, switch it to WinUSB before calling `enumerate()` or `connect()`. The Rust crate does not install drivers.
 
 ### Linux with glibc (Experimental)
 

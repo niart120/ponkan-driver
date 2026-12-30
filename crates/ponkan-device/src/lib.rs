@@ -2,8 +2,8 @@
 //! [DeviceInfo::connect] の後に [Device::read] で一転送ずつ受け取る。
 //!
 //! Windows 11 と Linux（glibc）の x86_64・Arm64 を対象とする。
-//! Windows の WinUSB 版（Arm64 を含む）と Linux は Experimental。
-//! これらの環境では実機での取得、終了、再接続は未検証。
+//! Windows では WinUSB 版 D3XX の FTD3XXWU.dll を使う。
+//! Windows Arm64 と Linux は Experimental。これらの環境での実機取得、終了、再接続は未検証。
 //!
 //! 同時接続は 1 プロセス 1 台。接続中も [discover] で切り替え先を探せる。
 //! [Device::disconnect] の完了後に [enumerate] で接続先を確認する。

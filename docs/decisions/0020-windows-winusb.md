@@ -1,6 +1,8 @@
 # ADR 0020　Windows Arm64 と x64 で WinUSB 版 D3XX を使う
 
-採用。Windows 11 Arm64（`aarch64-pc-windows-msvc`）を Experimental とし、x64 でも WinUSB 版を選べるようにする。両 CPU とも WinUSB での実機取得は未検証。
+[ADR 0021](0021-windows-winusb-only.md) で DLL の選択と公開条件を変更した。以下は両方式を併用する当初の設計である。
+
+Windows 11 Arm64（`aarch64-pc-windows-msvc`）を Experimental とし、x64 でも WinUSB 版を選べるようにする。両 CPU とも WinUSB での実機取得は未検証。
 
 ## DLL の選択
 
@@ -23,4 +25,4 @@ WDF 1.3.0.10 と WinUSB 1.4.0.6 の `FTD3XX.h` で必要な関数の宣言は共
 - `FT_SetStreamPipe` の二つのフラグは 1 バイトの `BOOLEAN`、`FT_GetOverlappedResult` の待機指定は 4 バイトの `BOOL` とする。
 - `FT_ControlTransfer` は 8 バイトの `FT_SETUP_PACKET` を値渡しする。パイプの読み書きは末尾に `OVERLAPPED` へのポインターを渡し、同期転送では null とする。
 
-ABI の一致だけでは、短い転送、入力中断後の完了通知、電源 OFF 時の待機時間は分からない。[受け入れ条件](../requirements.md#windows-winusb-の検証範囲)に従って CPU とドライバーごとに結果を区別する。
+ABI の一致だけでは、短い転送、入力中断後の完了通知、電源 OFF 時の待機時間は分からない。[受け入れ条件](../requirements.md#winusb-移行時の公開条件)に従って CPU とドライバーごとに結果を区別する。

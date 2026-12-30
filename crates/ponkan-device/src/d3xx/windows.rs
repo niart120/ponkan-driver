@@ -13,13 +13,7 @@ use libloading::os::windows::{
 use std::ptr;
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
-const WINUSB: &str = "FTD3XXWU.dll";
-const WDF: &str = "FTD3XX.dll";
-pub(crate) const LIBRARY_NAME: &str = if cfg!(target_arch = "aarch64") {
-    WINUSB
-} else {
-    "FTD3XX.dll / FTD3XXWU.dll"
-};
+pub(crate) const LIBRARY_NAME: &str = "FTD3XXWU.dll";
 pub(super) const WRITE: &str = "FT_WritePipe";
 // FT_SetStreamPipe takes BOOLEAN, unlike the BOOL in FT_GetOverlappedResult.
 pub(super) type Bool = u8;
@@ -27,25 +21,11 @@ pub(super) type Handles = super::HandleOps;
 type PipeIo =
     unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut OVERLAPPED) -> Status;
 
-fn library_name(beside_exe: impl Fn(&str) -> bool) -> &'static str {
-    // A private WinUSB deployment can override a system-wide WDF installation.
-    if cfg!(target_arch = "aarch64") || (!beside_exe(WDF) && beside_exe(WINUSB)) {
-        WINUSB
-    } else {
-        WDF
-    }
-}
-
 pub(super) fn load_library() -> Result<Library> {
-    let exe = std::env::current_exe().ok();
-    let name = library_name(|dll| {
-        exe.as_ref()
-            .is_some_and(|path| path.with_file_name(dll).is_file())
-    });
     // SAFETY: restrict the vendor DLL search to the executable directory and System32.
     unsafe {
         WinLibrary::load_with_flags(
-            name,
+            LIBRARY_NAME,
             LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     }
@@ -62,7 +42,7 @@ pub(super) struct Io {
 
 impl Io {
     pub(super) fn load(dll: &Library) -> Result<Self> {
-        // SAFETY: Both Windows SDKs use an OVERLAPPED pointer for these calls.
+        // SAFETY: The WinUSB D3XX SDK uses an OVERLAPPED pointer for pipe I/O.
         // Api retains the DLL until after the last operation.
         unsafe {
             Ok(Self {
@@ -148,19 +128,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_one_driver_family_before_loading() {
-        assert_eq!(library_name(|dll| dll == WINUSB), WINUSB);
-        let default = if cfg!(target_arch = "aarch64") {
-            WINUSB
-        } else {
-            WDF
-        };
-        assert_eq!(library_name(|_| false), default);
-        assert_eq!(library_name(|dll| dll == WDF), default);
-        assert_eq!(library_name(|_| true), default);
-    }
-
-    #[test]
     fn windows_sdk_layout() {
         assert_eq!(size_of::<Bool>(), 1);
         assert_eq!((size_of::<OVERLAPPED>(), align_of::<OVERLAPPED>()), (32, 8));
@@ -168,7 +135,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Windows D3XX and no Ponkan board"]
+    #[ignore = "requires no FTD3XXWU.dll in the application directory or System32"]
+    fn missing_winusb_library() {
+        let _serial = crate::tests::RESERVATION_TESTS.lock().unwrap();
+        let error = crate::enumerate().expect_err("WinUSB D3XX is missing");
+        assert!(matches!(error, Error::Library(_)));
+        assert!(error.to_string().starts_with("FTD3XXWU.dll:"));
+    }
+
+    #[test]
+    #[ignore = "requires WinUSB D3XX and no Ponkan board"]
     fn real_library_without_board() -> Result<()> {
         let _serial = crate::tests::RESERVATION_TESTS.lock().unwrap();
         assert!(crate::discover()?.is_empty());

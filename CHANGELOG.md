@@ -1,17 +1,23 @@
 # 変更履歴
 
-## ponkan-device 未リリース
+## ponkan-device 0.3.0（未リリース）
 
-Windows 11 Arm64（MSVC）に対応し、x64 でも [WinUSB 版 D3XX 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) を選べるようにした。**WinUSB 版は両 CPU とも Experimental。実機での映像・音声取得、終了、再接続は未検証。**
+**破壊的変更**　Windows 11 x64 の D3XX を [WinUSB 版 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) に統一した。Windows 11 Arm64（MSVC）も同じ方式で Experimental として追加した。Windows の両 CPU とも WinUSB での実機取得・終了・再接続は未検証。[x64 の実機試験](docs/requirements.md#winusb-移行時の公開条件)に合格するまで公開しない。
 
-Arm64 は `FTD3XXWU.dll` を使う。x64 は実行ファイルの隣に `FTD3XXWU.dll` だけを置くと WinUSB 版を選ぶ。両方の DLL がある場合と、どちらもない場合は従来どおり WDF 版の `FTD3XX.dll` を使う。[ドライバーと DLL の組み合わせ](docs/decisions/0020-windows-winusb.md)を確認する。
+### 0.2 系からの移行
 
-Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイトの `BOOLEAN` に合わせた。WDF 1.3.0.10 と WinUSB 1.4.0.6 のヘッダーを照合し、下記の各 DLL が必須の 16 関数を公開していることを確認した。
+依存指定を `ponkan-device = "0.3"` に変更する。公開 API と Linux の実行条件は変わらない。
+
+Windows ではボードに `WU_FTD3XX_Driver` の WinUSB ドライバーを適用し、アプリの CPU に合う `FTD3XXWU.dll` を[実行ファイルの隣に配置する](README.md#実行環境)。旧 `FTD3XX.dll` は読み込まない。ドライバーの変更は同じボードを使う他のアプリにも影響し得る。WDF が必要な環境ではドライバーと 0.2 系を維持する。
+
+### 検証範囲
+
+Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイトの `BOOLEAN` に合わせた。WinUSB 1.4.0.6 の x64・Arm64 DLL は必須の 16 関数をすべて公開している。
 
 | 環境 | 検査範囲 |
 | --- | --- |
-| Windows 11 x64 | 自動テスト 54 件とドキュメントテスト 2 件に合格。WDF 1.3.0.10 と WinUSB 1.4.0.6 の実 DLL で、ボード未接続時の空の列挙、接続失敗、再列挙を確認 |
-| Windows 11 Arm64 | [GitHub Actions の Arm64 環境](https://github.com/niart120/ponkan-driver/actions/runs/52713305211)で自動テスト 54 件とドキュメントテスト 2 件に合格。全サンプルをビルドし、D3XX を使わずに `discover()` が候補 0 件で正常終了。WinUSB 1.4.0.6 の Arm64 DLL は静的に照合し、実 DLL での未接続試験は未実施 |
+| Windows 11 x64 | 自動テスト 53 件とドキュメントテスト 2 件に合格。WinUSB 版の実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
+| Windows 11 Arm64 | テストと全サンプルをクロスビルド。実 DLL での未接続試験は未実施。[Arm64 での自動テストと探索の実行](https://github.com/niart120/ponkan-driver/actions/runs/52713305211)は DLL 選択処理を削除する前の結果 |
 
 ## ponkan-device 0.2.0
 
