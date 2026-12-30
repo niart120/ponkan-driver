@@ -7,7 +7,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["3ds", "capture", "usb", "video", "pcm"]
 categories = ["hardware-support", "multimedia::video", "multimedia::audio"]
-description = "Direct video and PCM capture from Loopy new 3DS XL boards on Windows x64 and Linux (experimental)"
+description = "Direct video and PCM capture from Loopy new 3DS XL boards on Windows x64, with experimental Windows Arm64 and Linux support"
 
 [dependencies]
 ponkan-core = { path = "../ponkan-core", version = "0.1.0" }
@@ -35,4 +35,4 @@ workspace = true
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

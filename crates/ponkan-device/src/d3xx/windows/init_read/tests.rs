@@ -60,7 +60,7 @@ unsafe extern "system" fn read(
     _: *mut u8,
     _: u32,
     count: *mut u32,
-    _: Handle,
+    _: *mut OVERLAPPED,
 ) -> Status {
     // SAFETY: both pointers are live for this synchronous callback.
     unsafe {

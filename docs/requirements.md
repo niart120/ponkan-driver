@@ -6,7 +6,8 @@ Rust アプリケーションから Loopy 製 new 3DS XL ボードの 2D 映像�
 
 | 対象 | D3XX | 対応範囲 |
 | --- | --- | --- |
-| Windows 11 x64 | Windows x64 ドライバー 1.3.0.10 以上 | 既存の実機試験を含む受け入れ条件を維持する。 |
+| Windows 11 x64 | WDF ドライバー 1.3.0.10 以上 | 既存の実機試験を含む受け入れ条件を維持する。 |
+| Windows 11 x64 / Arm64（Arm64 は MSVC） | [WinUSB 版 1.4.0.6](decisions/0020-windows-winusb.md) | Experimental。両 CPU とも WinUSB での実機取得・終了・再接続は未検証。 |
 | Linux x86_64 / Arm64（glibc） | [各 CPU 向けの Linux 版 1.1.8](decisions/0015-linux-experimental.md#linux-の呼び出し規約) | Experimental。両方とも Linux 実機での取得・終了・再接続は未検証。 |
 
 ## 受け入れ条件
@@ -48,6 +49,14 @@ Windows と Linux の同時接続は [1 プロセス 1 台](decisions/0017-devic
 | 選択後に同じシリアル番号の機器が増えた | 接続直前の D3XX 一覧で対象の空でない番号が重複したら、機器を開かずに `Error::Disconnected` を返す。使用中や対象外の製品が同じ番号を返す場合も含む。 |
 
 両 OS の模擬試験で、同時に予約を試みた場合に一件だけが成功すること、競合した呼び出しが D3XX を呼ばないこと、失敗やタイムアウト後の予約の寿命を確認する。
+
+## Windows WinUSB の検証範囲
+
+x64 の既存アプリは WDF 版をそのまま利用できること。WinUSB を使う場合も利用側の Rust コードや公開 API を変えず、[DLL の配置](decisions/0020-windows-winusb.md#dll-の選択)で選択できること。
+
+両 CPU でテストとサンプルをビルドし、公式ヘッダーの型と DLL の必須関数を照合する。Windows Arm64 でのテスト実行、実 DLL での未接続試験、ボードを使う試験はクロスビルドと区別する。未接続試験では探索と列挙が空で成功し、存在しないボードへの接続が `Error::Disconnected` になり、再列挙できることを確認する。
+
+実機試験では共通条件に加え、本体電源 OFF 時の接続、初期化中の入力中断と完了回収、連続取得時の短い転送を調べる。実機未検証で公開する場合は README とリリースノートに Experimental と未検証の範囲を明記する。
 
 ## Linux Experimental の初回公開条件
 

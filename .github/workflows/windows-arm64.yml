@@ -1,0 +1,30 @@
+name: Windows Arm64
+
+on:
+  push:
+    paths:
+      - ".github/workflows/windows-arm64.yml"
+      - "crates/**"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_TARGET: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-pc-windows-msvc
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --examples --locked
+      - name: Discover USB devices without D3XX
+        run: cargo run --locked -p ponkan-device --example discover

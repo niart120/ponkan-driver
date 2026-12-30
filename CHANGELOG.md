@@ -1,5 +1,18 @@
 # 変更履歴
 
+## ponkan-device 未リリース
+
+Windows 11 Arm64（MSVC）に対応し、x64 でも [WinUSB 版 D3XX 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) を選べるようにした。**WinUSB 版は両 CPU とも Experimental。実機での映像・音声取得、終了、再接続は未検証。**
+
+Arm64 は `FTD3XXWU.dll` を使う。x64 は実行ファイルの隣に `FTD3XXWU.dll` だけを置くと WinUSB 版を選ぶ。両方の DLL がある場合と、どちらもない場合は従来どおり WDF 版の `FTD3XX.dll` を使う。[ドライバーと DLL の組み合わせ](docs/decisions/0020-windows-winusb.md)を確認する。
+
+Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイトの `BOOLEAN` に合わせた。WDF 1.3.0.10 と WinUSB 1.4.0.6 のヘッダーを照合し、下記の各 DLL が必須の 16 関数を公開していることを確認した。
+
+| 環境 | 検査範囲 |
+| --- | --- |
+| Windows 11 x64 | 自動テスト 54 件とドキュメントテスト 2 件に合格。WDF 1.3.0.10 と WinUSB 1.4.0.6 の実 DLL で、ボード未接続時の空の列挙、接続失敗、再列挙を確認 |
+| Windows Arm64 | x64 から両クレートのテストと全サンプルをクロスビルド。WinUSB 1.4.0.6 の Arm64 DLL は静的に照合。Arm64 での実行は未確認 |
+
 ## ponkan-device 0.2.0
 
 glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimental。両 CPU とも実機での映像・音声取得、終了、再接続は未検証。**

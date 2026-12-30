@@ -4,7 +4,7 @@ Loopy 製 new 3DS XL キャプチャボード（`N3DSXL` / `N3DSXL.2`）から�
 
 取得開始後の再接続、欠落補完、再生周期や遅延の制御、音声の再標本化、配信や仮想入力は対象外です。必要に応じて利用側で実装してください。
 
-**Linux 対応は Experimental です。** x86_64 と Arm64（glibc）を対象としています。Linux 実機での映像・音声取得、終了、再接続は未検証です。[検証範囲と制約](CHANGELOG.md)を確認してください。
+**Windows の WinUSB 版と Linux 対応は Experimental です。** いずれも x86_64 と Arm64 で実機による映像・音声取得、終了、再接続は未検証です。[検証範囲と制約](CHANGELOG.md)を確認してください。
 
 ## 導入
 
@@ -82,10 +82,19 @@ Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台で�
 
 D3XX は実行時に読み込みます。ビルド時には不要で、本リポジトリには同梱していません。取得前にボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
 
-### Windows 11 x64
+### Windows 11 x64（WDF）
 
-- **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
+- **FTDI D3XX ドライバー（WDF 版 1.3.0.10 以上）**　[FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
 - **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。
+
+### Windows 11 x64・Arm64（WinUSB、Experimental）
+
+[FTDI の WinUSB 版 D3XX 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) を使います。Arm64 の対象は `aarch64-pc-windows-msvc` です。
+
+1. ボードに `WU_FTD3XX_Driver` の WinUSB ドライバーを適用します。
+2. アプリの CPU に合わせて `WU_FTD3XXLib/Dynamic` の `x64` または `ARM64` から `FTD3XXWU.dll` を実行ファイルと同じフォルダーに配置します。
+
+x64 では同じフォルダーに `FTD3XX.dll` もあると WDF 版が優先されます。[DLL の選択規則](docs/decisions/0020-windows-winusb.md)を確認してください。
 
 ### Linux（Experimental）
 

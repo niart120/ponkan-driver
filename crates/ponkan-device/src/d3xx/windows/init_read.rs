@@ -115,7 +115,7 @@ impl InitRead {
                 buffer.as_mut_ptr(),
                 len,
                 &raw mut count,
-                request.cast(),
+                request,
             )
         };
         let mut forced = None;

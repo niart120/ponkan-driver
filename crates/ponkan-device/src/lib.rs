@@ -1,8 +1,9 @@
 //! Ponkan 取得 API。利用可能な機器を [enumerate] で選び、
 //! [DeviceInfo::connect] の後に [Device::read] で一転送ずつ受け取る。
 //!
-//! Windows 11 x64 と Linux（glibc の x86_64・Arm64）を対象とする。
-//! Linux は Experimental。実機での取得、終了、再接続は未検証。
+//! Windows 11 と Linux（glibc）の x86_64・Arm64 を対象とする。
+//! Windows の WinUSB 版（Arm64 を含む）と Linux は Experimental。
+//! これらの環境では実機での取得、終了、再接続は未検証。
 //!
 //! 同時接続は 1 プロセス 1 台。接続中も [discover] で切り替え先を探せる。
 //! [Device::disconnect] の完了後に [enumerate] で接続先を確認する。
@@ -10,6 +11,7 @@
 
 #[cfg(not(any(
     all(windows, target_arch = "x86_64"),
+    all(windows, target_arch = "aarch64", target_env = "msvc"),
     all(
         target_os = "linux",
         target_env = "gnu",
@@ -17,7 +19,9 @@
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
-compile_error!("ponkan-device supports Windows x64 or Linux GNU on x86_64 and aarch64");
+compile_error!(
+    "ponkan-device supports Windows x64, Windows Arm64 MSVC or Linux GNU on x86_64 and aarch64"
+);
 
 mod clock;
 mod d3xx;

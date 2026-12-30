@@ -1,4 +1,4 @@
-//! Windows x64 のパイプ設定、同期転送と初期化時の非同期読み取り。
+//! Windows のパイプ設定、同期転送と初期化時の非同期読み取り。
 mod init_read;
 mod recovery;
 
@@ -10,19 +10,42 @@ use init_read::InitRead;
 use libloading::os::windows::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary,
 };
-use std::{ffi::c_void, ptr};
+use std::ptr;
+use windows_sys::Win32::System::IO::OVERLAPPED;
 
-pub(crate) const LIBRARY_NAME: &str = "FTD3XX.dll";
+const WINUSB: &str = "FTD3XXWU.dll";
+const WDF: &str = "FTD3XX.dll";
+pub(crate) const LIBRARY_NAME: &str = if cfg!(target_arch = "aarch64") {
+    WINUSB
+} else {
+    "FTD3XX.dll / FTD3XXWU.dll"
+};
 pub(super) const WRITE: &str = "FT_WritePipe";
-pub(super) type Bool = i32;
+// FT_SetStreamPipe takes BOOLEAN, unlike the BOOL in FT_GetOverlappedResult.
+pub(super) type Bool = u8;
 pub(super) type Handles = super::HandleOps;
-type PipeIo = unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut c_void) -> Status;
+type PipeIo =
+    unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut OVERLAPPED) -> Status;
+
+fn library_name(beside_exe: impl Fn(&str) -> bool) -> &'static str {
+    // A private WinUSB deployment can override a system-wide WDF installation.
+    if cfg!(target_arch = "aarch64") || (!beside_exe(WDF) && beside_exe(WINUSB)) {
+        WINUSB
+    } else {
+        WDF
+    }
+}
 
 pub(super) fn load_library() -> Result<Library> {
+    let exe = std::env::current_exe().ok();
+    let name = library_name(|dll| {
+        exe.as_ref()
+            .is_some_and(|path| path.with_file_name(dll).is_file())
+    });
     // SAFETY: restrict the vendor DLL search to the executable directory and System32.
     unsafe {
         WinLibrary::load_with_flags(
-            LIBRARY_NAME,
+            name,
             LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     }
@@ -39,7 +62,7 @@ pub(super) struct Io {
 
 impl Io {
     pub(super) fn load(dll: &Library) -> Result<Self> {
-        // SAFETY: Windows x64 ftd3xx.h uses an OVERLAPPED pointer for these calls.
+        // SAFETY: Both Windows SDKs use an OVERLAPPED pointer for these calls.
         // Api retains the DLL until after the last operation.
         unsafe {
             Ok(Self {
@@ -117,5 +140,44 @@ impl Device<'_> {
             return Err(Error::InvalidResponse);
         }
         Ok(received as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_one_driver_family_before_loading() {
+        assert_eq!(library_name(|dll| dll == WINUSB), WINUSB);
+        let default = if cfg!(target_arch = "aarch64") {
+            WINUSB
+        } else {
+            WDF
+        };
+        assert_eq!(library_name(|_| false), default);
+        assert_eq!(library_name(|dll| dll == WDF), default);
+        assert_eq!(library_name(|_| true), default);
+    }
+
+    #[test]
+    fn windows_sdk_layout() {
+        assert_eq!(size_of::<Bool>(), 1);
+        assert_eq!((size_of::<OVERLAPPED>(), align_of::<OVERLAPPED>()), (32, 8));
+        assert_eq!(std::mem::offset_of!(OVERLAPPED, hEvent), 24);
+    }
+
+    #[test]
+    #[ignore = "requires Windows D3XX and no Ponkan board"]
+    fn real_library_without_board() -> Result<()> {
+        let _serial = crate::tests::RESERVATION_TESTS.lock().unwrap();
+        assert!(crate::discover()?.is_empty());
+        assert!(crate::enumerate()?.is_empty());
+        assert!(matches!(
+            crate::tests::board(c"absent").connect(),
+            Err(Error::Disconnected)
+        ));
+        assert!(crate::enumerate()?.is_empty());
+        Ok(())
     }
 }
