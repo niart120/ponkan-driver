@@ -18,15 +18,12 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-use crate::{DeviceInfo, Error, Result};
+use crate::{DeviceInfo, Error, PRODUCTS, Result, VID, supported_product};
 use libloading::Library;
 use platform::Bool;
 pub(super) use platform::LIBRARY_NAME;
 use ponkan_core::protocol::TRANSFER_BYTES;
 
-const PRODUCTS: [&str; 2] = ["N3DSXL", "N3DSXL.2"];
-
-const VID: u16 = 0x0403;
 const INPUT: u8 = 0x82;
 const OUTPUT: u8 = 0x02;
 const SPI_ON: &[u8] = &[0x40, 0x80, 0, 0];
@@ -130,7 +127,7 @@ pub(super) struct Api {
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
     stream: unsafe extern "system" fn(Handle, Bool, Bool, u8, u32) -> Status,
     io: platform::Io,
-    _library: platform::LoadedLibrary,
+    _library: Library,
 }
 
 fn status(code: Status, function: &'static str) -> Result<()> {
@@ -142,8 +139,30 @@ fn status(code: Status, function: &'static str) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+pub(super) static LOAD_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+// FT_Create takes only the serial, so even a filtered-out row can make it ambiguous.
+fn check_target(
+    target: &DeviceInfo,
+    available: &[DeviceInfo],
+    serial_excluded: bool,
+) -> Result<()> {
+    let found = if target.serial.is_empty() {
+        available.iter().any(|item| item.matches(target))
+    } else {
+        !serial_excluded
+            && DeviceInfo::unique_by_serial(available, target.serial())
+                .is_some_and(|item| item.matches(target))
+    };
+    found.then_some(()).ok_or(Error::Disconnected)
+}
+
 impl Api {
     pub(super) fn load() -> Result<Self> {
+        #[cfg(test)]
+        LOAD_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let lib = platform::load_library()?;
         // SAFETY: the shared declarations follow ftd3xx.h. The system ABI is C on Linux.
         // All function pointers are private and Api retains the module until every Device is closed.
@@ -175,7 +194,7 @@ impl Api {
         self.scan(|_, _| {})
     }
 
-    // Windows recovery also needs the rows omitted from the public list.
+    // Connection checks also need the rows omitted from the public list.
     fn scan(&self, mut excluded: impl FnMut(u32, Entry<'_>)) -> Result<Vec<DeviceInfo>> {
         let mut count = 0;
         // SAFETY: count points to a live writable DWORD and self keeps the module loaded.
@@ -211,8 +230,7 @@ impl Api {
                 serial: CStr::from_bytes_until_nul(&serial).map_err(|_| Error::InvalidResponse)?,
             };
             if entry.flags & 1 == 0
-                && entry.id >> 16 == u32::from(VID)
-                && let Some(product) = PRODUCTS.into_iter().find(|p| p.as_bytes() == entry.name)
+                && let Some(product) = supported_product((entry.id >> 16) as u16, entry.name)
             {
                 found.push(DeviceInfo {
                     index,
@@ -395,6 +413,24 @@ impl StringDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::board;
+
+    #[test]
+    fn target_checks_the_serial_before_product_and_preserves_anonymous_selection() {
+        let target = board(c"A");
+        let mut other = board(c"A");
+        other.product = "N3DSXL.2";
+        assert!(matches!(
+            check_target(&target, &[board(c"A"), other], false),
+            Err(Error::Disconnected)
+        ));
+        let mut moved = board(c"A");
+        moved.index += 1;
+        check_target(&target, &[moved, board(c"B")], false).unwrap();
+        let mut anonymous = board(c"");
+        anonymous.index += 1;
+        check_target(&board(c""), &[anonymous, board(c"")], true).unwrap();
+    }
 
     #[test]
     fn write_failure_aborts_once_and_keeps_the_command_error() {

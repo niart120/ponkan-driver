@@ -4,7 +4,6 @@ use super::{
     Api, AtomicBool, Device, DeviceInfo, Error, Handle, HandleOps, INPUT, Library, OUTPUT, Result,
     Status, check_stop, finish_write, initial::Drain, status,
 };
-use std::sync::{Mutex, MutexGuard, TryLockError};
 
 pub(crate) const LIBRARY_NAME: &str = "libftd3xx.so";
 pub(super) const WRITE: &str = "FT_WritePipeEx";
@@ -13,36 +12,9 @@ pub(super) type Bool = u32;
 const FIFO: u8 = 0;
 const TIMEOUT_MS: u32 = 200;
 
-// Rebuilding the SDK's device list can invalidate an open handle. Never wait
-// for a live Device here: the caller of enumerate may itself own that Device.
-static SESSION: Mutex<()> = Mutex::new(());
-
-pub(super) struct LoadedLibrary {
-    library: Library,
-    // Field order releases the library before allowing the next enumeration.
-    _session: MutexGuard<'static, ()>,
-}
-
-impl std::ops::Deref for LoadedLibrary {
-    type Target = Library;
-
-    fn deref(&self) -> &Library {
-        &self.library
-    }
-}
-
-pub(super) fn load_library() -> Result<LoadedLibrary> {
-    let session = match SESSION.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::WouldBlock) => return Err(Error::Disconnected),
-        Err(TryLockError::Poisoned(error)) => error.into_inner(),
-    };
+pub(super) fn load_library() -> Result<Library> {
     // SAFETY: the application must install FTDI's library in a trusted loader search path.
-    let library = unsafe { Library::new(LIBRARY_NAME) }.map_err(Error::Library)?;
-    Ok(LoadedLibrary {
-        library,
-        _session: session,
-    })
+    unsafe { Library::new(LIBRARY_NAME) }.map_err(Error::Library)
 }
 
 #[repr(C)]
@@ -139,9 +111,10 @@ impl Io {
 
 impl Api {
     pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
-        if !self.list()?.iter().any(|item| item.matches(candidate)) {
-            return Err(Error::Disconnected);
-        }
+        let mut serial_excluded = false;
+        let available =
+            self.scan(|_, entry| serial_excluded |= entry.serial == candidate.serial())?;
+        super::check_target(candidate, &available, serial_excluded)?;
         let mut device = self.open_checked(candidate, stop)?;
         device.initialize(stop)?;
         device.set_read_timeout(TIMEOUT_MS)?;

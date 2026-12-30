@@ -1,16 +1,66 @@
 use super::*;
+use std::sync::{Barrier, Mutex};
+
+// Only tests that exercise the process-wide reservation need to run in sequence.
+pub(super) static RESERVATION_TESTS: Mutex<()> = Mutex::new(());
+
+pub(super) fn board(serial: &CStr) -> DeviceInfo {
+    DeviceInfo {
+        index: 1,
+        location: 2,
+        id: 0x0403601e,
+        product: "N3DSXL",
+        serial: serial.into(),
+    }
+}
+
+fn assert_busy() {
+    let before = d3xx::LOAD_ATTEMPTS.load(Ordering::Relaxed);
+    assert!(matches!(enumerate(), Err(Error::Busy)));
+    for serial in [c"board", c"other"] {
+        assert!(matches!(board(serial).connect(), Err(Error::Busy)));
+    }
+    assert_eq!(d3xx::LOAD_ATTEMPTS.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn simultaneous_reservations_have_one_winner() {
+    let _serial = RESERVATION_TESTS.lock().unwrap();
+    let barrier = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let attempt = || {
+            barrier.wait();
+            Reservation::acquire()
+        };
+        let other = scope.spawn(attempt);
+        [attempt(), other.join().unwrap()]
+    });
+    assert!(matches!(
+        results,
+        [Ok(_), Err(Error::Busy)] | [Err(Error::Busy), Ok(_)]
+    ));
+    assert_busy();
+    drop(results);
+    assert!(Reservation::acquire().is_ok());
+}
 
 #[test]
 fn startup_failure_reaches_caller() {
-    let result = Device::start(|_| Err(Error::Disconnected));
+    let _serial = RESERVATION_TESTS.lock().unwrap();
+    let result = board(c"board").connect_with(CONNECT_TIMEOUT, |selected, _| {
+        assert_eq!(selected.serial(), c"board");
+        assert_busy();
+        Err(Error::Disconnected)
+    });
     assert!(matches!(result, Err(Error::Disconnected)));
+    assert!(Reservation::acquire().is_ok());
 }
 
 #[test]
 fn short_read_then_valid_transfers_then_disconnect() -> Result<()> {
     for mark in [11u8, 22] {
         let before = clock_100ns();
-        let mut device = Device::start(move |pipe| {
+        let mut device = Device::spawn_worker(CONNECT_TIMEOUT, move |pipe| {
             let mut n: usize = 0;
             let mut buffers = [0; 2];
             pipe.receive(|data| {
@@ -68,7 +118,7 @@ fn short_read_then_valid_transfers_then_disconnect() -> Result<()> {
 }
 
 fn scripted(lengths: &'static [usize]) -> Result<Device> {
-    Device::start(move |pipe| {
+    Device::spawn_worker(CONNECT_TIMEOUT, move |pipe| {
         let mut lengths = lengths.iter().copied();
         pipe.receive(|_| lengths.next().ok_or(Error::Disconnected))
     })
@@ -118,7 +168,7 @@ fn other_errors_are_never_swallowed_or_given_a_new_budget() -> Result<()> {
 #[test]
 fn stop_after_fragment_prevents_another_usb_read() -> Result<()> {
     let (tx, rx) = sync_channel(1);
-    let device = Device::start(move |pipe| {
+    let device = Device::spawn_worker(CONNECT_TIMEOUT, move |pipe| {
         let stop = Arc::clone(&pipe.stop);
         let mut reads = 0;
         let result = pipe.receive(|_| {
@@ -136,7 +186,7 @@ fn stop_after_fragment_prevents_another_usb_read() -> Result<()> {
 
 #[test]
 fn timeout_is_terminal() -> Result<()> {
-    let mut device = Device::start(|pipe| {
+    let mut device = Device::spawn_worker(CONNECT_TIMEOUT, |pipe| {
         let mut reads = [Ok(2), Err(Error::Timeout("read"))].into_iter();
         pipe.receive(|_| reads.next().unwrap())
     })?;
@@ -147,8 +197,9 @@ fn timeout_is_terminal() -> Result<()> {
 
 #[test]
 fn reader_can_stop_with_both_buffers_in_flight() -> Result<()> {
+    let _serial = RESERVATION_TESTS.lock().unwrap();
     let (tx, rx) = sync_channel(2);
-    let device = Device::start(move |pipe| {
+    let device = board(c"board").connect_with(CONNECT_TIMEOUT, move |_, pipe| {
         pipe.receive(|_| {
             tx.send(()).unwrap();
             Ok(VIDEO_BYTES)
@@ -157,7 +208,13 @@ fn reader_can_stop_with_both_buffers_in_flight() -> Result<()> {
     for _ in 0..2 {
         rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
     }
+    let before = d3xx::LOAD_ATTEMPTS.load(Ordering::Relaxed);
+    // WSL can lack the USB sysfs tree. Discovery still must not use or release the reservation.
+    assert!(matches!(discover(), Ok(_) | Err(Error::Discovery(_))));
+    assert_eq!(d3xx::LOAD_ATTEMPTS.load(Ordering::Relaxed), before);
+    assert_busy();
     device.disconnect();
+    assert!(Reservation::acquire().is_ok());
     assert!(rx.recv().is_err());
     Ok(())
 }
@@ -179,65 +236,66 @@ fn serial_survives_renumbering_but_anonymous_selection_requires_location_and_ind
 
 #[test]
 fn waiting_timeout_does_not_end_the_session() -> Result<()> {
+    let _serial = RESERVATION_TESTS.lock().unwrap();
     let (tx, rx) = sync_channel(3);
-    let mut device = Device::start(move |pipe| {
+    let mut device = board(c"board").connect_with(CONNECT_TIMEOUT, move |_, pipe| {
         let mut first = true;
         pipe.receive(|_| {
             if std::mem::take(&mut first) {
                 return Ok(1);
             }
-            rx.recv().map_err(|_| Error::Stopped)
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Error::Disconnected)
         })
     })?;
     assert!(matches!(device.read(), Err(Error::WaitTimeout)));
+    assert_busy();
     tx.send(2).unwrap();
     tx.send(3).unwrap();
     tx.send(VIDEO_BYTES).unwrap();
-    drop(tx);
     assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 3));
+    assert_busy();
     assert!(device.read()?.pcm.is_empty());
+    drop(tx);
+    assert!(matches!(device.read(), Err(Error::Disconnected)));
+    assert!(Reservation::acquire().is_ok());
     Ok(())
 }
 
 #[test]
 fn startup_timeout_retains_reservation_until_cleanup_finishes() {
-    let info = DeviceInfo {
-        index: 1,
-        location: 2,
-        id: 0x0403601e,
-        product: "N3DSXL",
-        serial: CString::new("blocked-test").unwrap(),
-    };
-    let reservation = Reservation::acquire(&info).unwrap();
+    let _serial = RESERVATION_TESTS.lock().unwrap();
     let (resume, blocked) = sync_channel(1);
     let (finished, done) = sync_channel(1);
-    let start = Device::start_with_limit(Duration::from_millis(50), move |pipe| {
+    let start = board(c"board").connect_with(Duration::from_millis(50), move |_, pipe| {
         let stop = Arc::clone(&pipe.stop);
         drop(pipe);
         // Model a driver call blocking during destruction, after Pipe went away.
         let resumed = blocked.recv_timeout(Duration::from_secs(3)).is_ok();
-        drop(reservation);
         let _ = finished.send((resumed, stop.load(Ordering::Acquire)));
         Err(Error::Disconnected)
     });
     assert!(matches!(start, Err(Error::Timeout("connect"))));
-    assert!(matches!(
-        Reservation::acquire(&info),
-        Err(Error::Disconnected)
-    ));
+    assert_busy();
     resume.send(()).unwrap();
     assert_eq!(
         done.recv_timeout(Duration::from_secs(3)).unwrap(),
         (true, true)
     );
-    assert!(Reservation::acquire(&info).is_ok());
+    // The worker is detached after timeout. Observe its cleanup through the next reservation.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while let Err(error) = Reservation::acquire() {
+        assert!(matches!(error, Error::Busy));
+        assert!(std::time::Instant::now() < deadline, "reservation leaked");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
 fn late_start_does_not_capture_after_caller_leaves() {
     let (resume, wait) = sync_channel(1);
     let (finished, done) = sync_channel(1);
-    let start = Device::start_with_limit(Duration::from_millis(50), move |pipe| {
+    let start = Device::spawn_worker(Duration::from_millis(50), move |pipe| {
         wait.recv_timeout(Duration::from_secs(3)).unwrap();
         let result = pipe.receive(|_| panic!("late read"));
         finished

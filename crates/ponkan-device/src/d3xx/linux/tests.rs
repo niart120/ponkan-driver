@@ -7,7 +7,7 @@ use std::{
     mem::offset_of,
     ptr,
     sync::{
-        Arc, TryLockError,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ fn linux_transfer_layout() {
 #[test]
 #[ignore = "requires Linux D3XX, a visible USB bus and no Ponkan board"]
 fn real_library_without_board() -> Result<()> {
+    let _serial = crate::tests::RESERVATION_TESTS.lock().unwrap();
     assert!(
         std::fs::read_dir("/dev/bus/usb")
             .expect("USB bus directory is inaccessible")
@@ -40,6 +41,9 @@ fn real_library_without_board() -> Result<()> {
         "no USB bus visible"
     );
     assert!(crate::enumerate()?.is_empty());
+    assert!(matches!(board().connect(), Err(Error::Disconnected)));
+    assert!(crate::enumerate()?.is_empty());
+    let _reservation = crate::Reservation::acquire()?;
     let api = Api::load()?;
     let mut version = 0;
     // SAFETY: FT_GetLibraryVersion writes one DWORD and api keeps the module loaded.
@@ -67,6 +71,7 @@ fn real_library_without_board() -> Result<()> {
 #[derive(Default)]
 struct Fake {
     calls: Vec<&'static str>,
+    duplicate_flags: Option<u32>,
     stop_on_set: Option<Arc<AtomicBool>>,
     enabled: bool,
     get_error: Status,
@@ -92,16 +97,8 @@ fn record(call: &'static str) {
     FAKE.with_borrow_mut(|f| f.calls.push(call));
 }
 
-// Probe without blocking or panicking inside an FFI callback.
-fn record_locked(call: &'static str) {
-    if !matches!(SESSION.try_lock(), Err(TryLockError::WouldBlock)) {
-        record("missing session");
-    }
-    record(call);
-}
-
 unsafe extern "C" fn get(config: *mut TransferConfig, fifo: u32) -> Status {
-    record_locked("get");
+    record("get");
     // SAFETY: configure supplies an exclusive SDK struct for this call.
     let cfg = unsafe { &mut *config };
     if fifo != 0 || cfg.size != 56 {
@@ -113,7 +110,7 @@ unsafe extern "C" fn get(config: *mut TransferConfig, fifo: u32) -> Status {
 }
 
 unsafe extern "C" fn set(config: *mut TransferConfig, fifo: u32) -> Status {
-    record_locked("set");
+    record("set");
     // SAFETY: configure retains the struct written by get.
     let cfg = unsafe { &*config };
     if fifo != 0 || cfg.stop_on_underrun != 1 || cfg.pipes[0].buffer_size != 32768 {
@@ -128,7 +125,7 @@ unsafe extern "C" fn set(config: *mut TransferConfig, fifo: u32) -> Status {
 }
 
 unsafe extern "system" fn open(_: *mut c_void, flag: u32, out: *mut Handle) -> Status {
-    record_locked("open");
+    record("open");
     let error = FAKE.with_borrow(|f| f.open_error);
     if error != 0 {
         return error;
@@ -142,7 +139,7 @@ unsafe extern "system" fn open(_: *mut c_void, flag: u32, out: *mut Handle) -> S
 }
 
 unsafe extern "system" fn close(_: Handle) -> Status {
-    record_locked("close");
+    record("close");
     0
 }
 
@@ -268,14 +265,15 @@ unsafe extern "system" fn stream(_: Handle, out: u32, input: u32, pipe: u8, len:
 }
 
 unsafe extern "system" fn count(out: *mut u32) -> Status {
-    record_locked("list");
+    record("list");
+    let duplicate = FAKE.with_borrow(|f| f.duplicate_flags.is_some());
     // SAFETY: inventory supplies a writable count.
-    unsafe { out.write(1) };
+    unsafe { out.write(1 + u32::from(duplicate)) };
     0
 }
 unsafe extern "system" fn detail(
     index: u32,
-    _: *mut u32,
+    flags: *mut u32,
     _: *mut u32,
     id: *mut u32,
     _: *mut u32,
@@ -283,11 +281,14 @@ unsafe extern "system" fn detail(
     product: *mut u8,
     _: *mut Handle,
 ) -> Status {
-    if index != 0 {
-        return 6;
-    }
-    // SAFETY: inventory supplies a writable ID and separate 256-byte string buffers.
+    let row_flags = match index {
+        0 => 0,
+        1 => FAKE.with_borrow(|f| f.duplicate_flags.unwrap_or_default()),
+        _ => return 6,
+    };
+    // SAFETY: inventory supplies writable flags, ID and separate 256-byte string buffers.
     unsafe {
+        flags.write(row_flags);
         id.write(0x0403601e);
         serial.copy_from_nonoverlapping(c"board".as_ptr().cast(), 6);
         product.copy_from_nonoverlapping(c"N3DSXL".as_ptr().cast(), 7);
@@ -334,11 +335,7 @@ fn api() -> Api {
             },
             write,
         },
-        _library: LoadedLibrary {
-            library: libloading::os::unix::Library::this().into(),
-            // Only the fixture waits for other tests. The public API always uses try_lock.
-            _session: SESSION.lock().unwrap_or_else(|e| e.into_inner()),
-        },
+        _library: libloading::os::unix::Library::this().into(),
     }
 }
 
@@ -350,18 +347,6 @@ fn board() -> DeviceInfo {
         serial: c"board".into(),
         id: 0x0403601e,
     }
-}
-
-#[test]
-fn live_session_rejects_reenumeration_and_another_connection() -> Result<()> {
-    let api = api();
-    let device = api.open_checked(&board(), &AtomicBool::new(false))?;
-    assert!(matches!(crate::enumerate(), Err(Error::Disconnected)));
-    assert!(matches!(board().connect(), Err(Error::Disconnected)));
-    drop(device);
-    assert!(matches!(crate::enumerate(), Err(Error::Disconnected)));
-    drop(api);
-    Ok(())
 }
 
 #[test]
@@ -399,6 +384,24 @@ fn release_follows_completion_and_only_read_timeouts_can_end_drain() -> Result<(
         device.drain(&stop, Instant::now()),
         Err(Error::Timeout("FT_SetPipeTimeout"))
     ));
+    Ok(())
+}
+
+#[test]
+fn duplicate_after_selection_prevents_configuration_and_open() -> Result<()> {
+    let api = api();
+    let selected = api.list()?.pop().unwrap();
+    for flags in [0, 1] {
+        FAKE.with_borrow_mut(|f| {
+            f.calls.clear();
+            f.duplicate_flags = Some(flags);
+        });
+        assert!(matches!(
+            api.connect(&selected, &AtomicBool::new(false)),
+            Err(Error::Disconnected)
+        ));
+        FAKE.with_borrow(|f| assert_eq!(f.calls, ["list"]));
+    }
     Ok(())
 }
 
