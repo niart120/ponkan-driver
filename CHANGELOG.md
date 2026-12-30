@@ -1,6 +1,6 @@
 # 変更履歴
 
-## ponkan-device 0.2.0（未公開）
+## ponkan-device 0.2.0
 
 glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimental。両 CPU とも実機での映像・音声取得、終了、再接続は未検証。**
 
@@ -16,7 +16,8 @@ Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](READ
 
 | 検査環境 | D3XX | 検査範囲 |
 | --- | --- | --- |
-| Ubuntu 24.04、WSL2、x86_64 | Linux x64 1.1.8 | ビルド、模擬試験、実ライブラリでの未接続時の列挙と転送設定の読み戻し |
+| Windows 11、x64 | 自動テストでは不要 | 自動テスト 52 件に合格。0.2.0 での実機回帰試験は未実施 |
+| Ubuntu 24.04、WSL2、x86_64 | Linux x64 1.1.8 | 自動テスト 48 件に合格。実ライブラリでボード未接続時の列挙と転送設定の読み戻しを確認 |
 | 同環境でクロスビルド、QEMU で Arm64 を実行 | [FTDI 公式 Linux ARM v8 1.1.8](https://ftdichip.com/wp-content/uploads/2026/07/libftd3xx-linux-arm-v8-1.1.8.tgz) | 自動テスト 48 件に合格。実ライブラリでボード未接続時の列挙と転送設定の読み戻しを確認。Raspberry Pi での実行は未検証 |
 
 Arm64 版の配布ヘッダーと Rust 実装を照合し、関数の呼び出し規約と構造体のサイズ・フィールド位置が一致することを確認した。共有ライブラリは ELF64（AArch64）で、必須の 17 関数をすべて公開している。[PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/) 同梱の Arm64 版と SHA-256 が一致した。
