@@ -1,6 +1,8 @@
 # 取得の設計
 
-Windows 11 x64 と [Linux の x86_64・Arm64（Experimental）](decisions/0015-linux-experimental.md) で公開 API と一転送の表現を共通にする。Linux は両 CPU とも実機での動作は未検証。
+Windows 11 と [Linux](decisions/0015-linux-experimental.md) の x86_64・Arm64 で公開 API と一転送の表現を共通にする。Windows Arm64 と Linux の両 CPU は Experimental とする。
+
+Windows では [ADR 0021](decisions/0021-windows-winusb-only.md) に従い、列挙と接続の際に WinUSB 版 D3XX 1.4.0.6 の `FTD3XXWU.dll` を読み込む。両 CPU で検索先を実行ファイルのディレクトリと System32 に限る。読み込みや必須関数の解決に失敗したら `Error::Library` を返す。旧 DLL への切り替えは行わない。
 
 Linux は glibc 環境を対象とし、列挙と接続の際に [アプリのターゲットに合う D3XX 1.1.8](decisions/0015-linux-experimental.md#linux-の呼び出し規約) を読み込む。Linux の探索、初期化、転送、計時、終了処理は x86_64 と Arm64 で共通とする。
 
@@ -50,19 +52,19 @@ OS の一覧自体を取得できなければ、原因を保持した `Error::Di
 
 ## 機器の選択と初期化
 
-Windows x64 用の D3XX カーネルドライバーは 1.3.0.10 以上を使う。1.3.0.4 では初期化時の同期読み取りが設定時間を超えて待機する場合がある。[FTDI の変更履歴](https://ftdichip.com/wp-content/uploads/2024/06/FTD3XXDriver_WHQLCertified_v1.3.0.10-ReleaseNotes.pdf)では、1.3.0.8 で読み取りのタイムアウトと入力中断の不具合を、1.3.0.10 で FT_ReadPipeEx の転送順序の不具合を修正している。
-
 `enumerate()` は D3XX の一覧から[対応機器の条件](#os-ごとの情報取得)を満たし、使用中フラグのない機器を返す。接続時に再列挙し、製品と VID/PID を照合する。シリアル番号があれば、[除外した行も含めて一意な場合](decisions/0019-unique-serial-on-open.md)だけその番号で開く。重複時は `Error::Disconnected` を返す。空なら列挙番号と位置が一致する場合だけ列挙番号で開く。同型機の入れ替えを識別するには固有のシリアル番号が必要になる。
 
 各初期化では[一つのハンドル](decisions/0007-connection.md)を取得終了まで使う。Linux では開く前に [FIFO 0 の転送設定](decisions/0015-linux-experimental.md#短い転送の扱い)を確認する。USB 記述子の VID/PID と製品文字列を再確認してから、出力 0x02、入力 0x82 を使う。Linux では読み書きに FIFO 番号 0 を渡す。
 
 SPI を有効にし、[ADR 0012](decisions/0012-drain.md) に従って 1 MiB の領域を再利用しながら残留データを読み捨てる。FT_OK で実長が正なら続ける。FT_OK で実長 0、またはドライバーの FT_TIMEOUT で入力を中断し、成功した場合だけ次に進む。排出全体の期限は開始から 750 ms で、超過時は Timeout("drain") とする。排出開始から最低 200 ms を確保し、停止要求を再確認してから SPI を再度有効にする。
 
-SPI の初期設定後にファームウェア 1 を選択する。構成応答のオフセット 3 が 0xC1 の場合は 2D 用に 0 を選び直す。選択のたびに 200 ms 待つ。[ADR 0013](decisions/0013-firmware-status.md) に従い、待機中の 50、100、150 ms を目標に USB 標準の GET_STATUS を送る。照会に失敗した場合や実長が 2 バイト以外の場合はその初期化を中止する。選択完了後に入力のストリーム長を設定して入力を中断し、同じ長さを再設定する。
+SPI の初期設定後にファームウェア 1 を選択する。構成応答のオフセット 3 が 0xC1 の場合は 2D 用に 0 を選び直す。選択のたびに 200 ms 待つ。[ADR 0013](decisions/0013-firmware-status.md) に従い、待機中の 50、100、150 ms を目標に USB 標準の GET_STATUS を送る。照会に失敗した場合や実長が 2 バイト以外の場合はその初期化を中止する。
+
+Windows では [ADR 0022](decisions/0022-winusb-capture-start.md) に従い、ファームウェア 1 選択後の SPI 再有効化と構成要求の間でも残留データを排出する。この排出にも 750 ms の期限を設ける。選択完了後に入力のストリーム長を設定し、Linux のみ入力を中断して同じ長さを再設定する。
 
 二つの構成読み取りでは [ADR 0011](decisions/0011-config-transfer.md) に従い、それぞれ 1,024 バイトを要求する。初回は 1～16 バイト、次は 4～16 バイトの応答を受け入れ、範囲外なら InvalidResponse を返す。
 
-Windows の排出と 2 回の構成読み取りは [ADR 0009](decisions/0009-initialization-timeout.md) に従い、FT_ReadPipe に OVERLAPPED を渡す。完了イベントを 500 ms 待っても通知がなければ入力を中断し、結果を回収して Timeout("FT_ReadPipe") を返す。この場合は排出でも続行しない。
+Windows の排出と 2 回の構成読み取りは [ADR 0009](decisions/0009-initialization-timeout.md) に従い、FT_ReadPipe に OVERLAPPED を渡す。個別の完了待ちは最長 500 ms とする。未完了のまま期限を過ぎたら入力を中断し、結果を回収する。[ADR 0024](decisions/0024-winusb-reset-eligibility.md) に従い、排出中は停止要求を優先し、排出期限が個別の期限より早いか同時なら Timeout("drain")、個別の期限が先なら Timeout("FT_ReadPipe") を返す。
 
 Linux は排出・構成読み取り・連続取得に FT_ReadPipeAsync、書き込みに同期 FT_WritePipeEx を使う。入力パイプのタイムアウトと書き込みの待機時間は 200 ms とし、排出中は残り時間に応じて短縮する。読み取りは一件ずつ発行し、[完了を回収して要求を解放する](decisions/0016-linux-session-and-read.md)。排出中の停止要求と期限は発行前と回収後に確認する。
 
@@ -72,7 +74,12 @@ Linux は排出・構成読み取り・連続取得に FT_ReadPipeAsync、書き
 
 Linux は接続時に選択した機器を再照合し、初期化を一度だけ試みる。失敗後の再列挙と再試行は行わない。
 
-Windows は [ADR 0008](decisions/0008-initialization-recovery.md) に従い、初回の FT_WritePipe 32 または FT_Create 3 に限り、後始末の直後に再列挙する。初回に空でない一意のシリアルを確認済みで、対象の消失を確認したら列挙終了から 50 ms ごとに再確認する。同じ VID/PID、製品名、シリアルの一台を確認できたら、後始末から 2 秒以内に一度だけ新しいハンドルで初期化する。再試行の失敗時には最初のエラーを返す。接続全体の準備待ちが先に切れた場合は Timeout("connect") を返す。
+Windows は初回に空でない一意のシリアルを確認済みの機器について、次のどちらかの条件で後始末の直後に再列挙する。
+
+- [ADR 0008](decisions/0008-initialization-recovery.md) の FT_WritePipe 32 または FT_Create 3 が発生した。この場合はポートを操作しない。
+- [ADR 0023](decisions/0023-winusb-port-reset.md) の最初の排出全体の期限切れ、または最初の構成読み取りでの FT_TIMEOUT が発生し、FT_ResetDevicePort が成功した。読み取りの完了回収と必要な中断・解放を終え、停止要求を確認してから、閉じる前のハンドルで一度だけ呼ぶ。中断・解放に失敗した場合や、強制中断後の完了結果が FT_OK、FT_TIMEOUT、FT_OPERATION_ABORTED 以外の場合はリセットしない。本体電源 OFF でも USB の再認識が起こり得る。
+
+対象の消失を確認したら列挙終了から 50 ms ごとに再確認する。同じ VID/PID、製品名、シリアルの一台を確認できたら、後始末から 2 秒以内に一度だけ新しいハンドルで初期化する。両経路で再試行の上限を共有し、再初期化中はリセットしない。復旧に失敗したら最初のエラーを返す。接続全体の準備待ちが先に切れた場合は Timeout("connect") を返す。
 
 使用中の対象、識別不能な使用中の機器、重複、列挙エラーを検出したら再試行を見送る。ただし失敗直後に [ADR 0010](decisions/0010-blank-busy-row.md) の識別情報が空の一行だけが残った場合は、50 ms 後に一度だけ再確認する。次の一覧が完全に空になった場合だけ消失と判定する。
 
@@ -99,7 +106,7 @@ USB スレッドは読み取りの成功と実長の上限を確認した直後�
 ## 異常と終了
 
 - connect は取得スレッド起動後に準備完了を最長 4 秒待つ。期限を超えたら Timeout("connect") を返す。取得スレッドの後始末が終わるまで、新たな列挙と接続は `Error::Busy` になる。ドライバーが復帰しなければ取得スレッドとその資源、予約はプロセス終了まで残り得る。
-- [ADR 0014](decisions/0014-initial-fragments.md) に従い、接続後の最初の有効転送までに届く 1～518,399 バイトの転送を最大 2 件読み捨てる。3 件目以降、ゼロ長、過大長、最初の有効転送後の長さ異常は実長を含む Packet として通知する。利用側は次の read で継続できる。
+- [ADR 0014](decisions/0014-initial-fragments.md) に従い、接続後の最初の有効転送までに届く 1～518,399 バイトの転送を最大 2 件読み捨てる。Windows では最初の読み取りがゼロ長ならこの 2 件に含める。その他のゼロ長、上限を超えた断片、過大長、最初の有効転送後の長さ異常は実長を含む Packet として通知する。利用側は次の read で継続できる。
 - WaitTimeout は完了キューを 1 秒待っても転送が届かなかったことを示す。再度 read を呼べる。
-- Windows はパイプに 200 ms を設定する。ドライバー 1.3.0.10 でも[初期化時の同期読み取りが設定時間を超えて戻らない場合がある](../investigations/read-timeout.md)。両 OS とも設定値は個々の呼び出しの所要時間を保証しない。連続取得中に D3XX がタイムアウトを報告したら Timeout、機器なしまたは未接続を報告したら Disconnected、その他のステータスは D3xx として処理名とコードを返す。汎用 I/O エラーから抜線は断定できない。
+- Windows はパイプに 200 ms を設定する。両 OS とも設定値は個々の呼び出しの所要時間を保証しない。連続取得中に D3XX がタイムアウトを報告したら Timeout、機器なしまたは未接続を報告したら Disconnected、その他のステータスは D3xx として処理名とコードを返す。汎用 I/O エラーから抜線は断定できない。
 - USB エラーで取得スレッドは終了する。読み取り済みの転送に続いてエラーを一度返し、以後は Stopped になる。disconnect または破棄で停止を通知し、スレッドの終了を待つ。読み取りの完了確認後に入力を中断してハンドルを閉じ、D3XX ライブラリを解放する。ドライバーが応答しない場合の終了所要時間に保証はない。

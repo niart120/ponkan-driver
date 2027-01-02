@@ -1,7 +1,8 @@
 //! 初期化中だけ OVERLAPPED を使う。完了の確認まで取得スレッドがすべての領域を保持する。
-use super::PipeIo;
+use super::{InitError, InitResult, PipeIo};
 use crate::d3xx::{
-    Device, Duration, Error, Handle, INPUT, Library, Result, Status, initial::Drain, status,
+    Device, Duration, Error, Handle, INPUT, Library, Result, Status, check_stop, initial::Drain,
+    status,
 };
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -18,23 +19,38 @@ const INCOMPLETE: Status = 25;
 const WAIT_MS: u32 = 500;
 const STOP_CHECK: Duration = Duration::from_millis(50);
 
-// SAFETY: event belongs to the outstanding request and stays live throughout.
-unsafe fn wait(event: Handle, drain: Option<&Drain<'_>>) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(WAIT_MS.into());
-    loop {
-        let mut until = deadline;
-        if let Some(drain) = drain {
-            drain.check()?;
-            until = until.min(drain.deadline).min(Instant::now() + STOP_CHECK);
+// A late wakeup can miss both deadlines. The earlier deadline determines
+// whether this is a recoverable drain timeout (ADR 0012, 0023).
+fn wait_interval(
+    now: Instant,
+    read_deadline: Instant,
+    drain: Option<&Drain<'_>>,
+) -> InitResult<Duration> {
+    let mut until = read_deadline;
+    if let Some(drain) = drain {
+        check_stop(drain.stop)?;
+        if drain.deadline <= read_deadline && now >= drain.deadline {
+            return Err(InitError::DrainTimeout);
         }
-        let left = until.saturating_duration_since(Instant::now());
+        until = until.min(drain.deadline).min(now + STOP_CHECK);
+    }
+    if now >= read_deadline {
+        return Err(Error::Timeout("FT_ReadPipe").into());
+    }
+    Ok(until.saturating_duration_since(now))
+}
+
+// SAFETY: event belongs to the outstanding request and stays live throughout.
+unsafe fn wait(event: Handle, deadline: Instant, drain: Option<&Drain<'_>>) -> InitResult<()> {
+    loop {
+        let left = wait_interval(Instant::now(), deadline, drain)?;
         // Round up to the next millisecond. The wait never exceeds WAIT_MS.
         let ms = left.as_nanos().div_ceil(1_000_000) as u32;
         // SAFETY: the caller retains the initialized OVERLAPPED and event.
         match unsafe { WaitForSingleObject(event, ms) } {
             WAIT_OBJECT_0 => return Ok(()),
-            WAIT_TIMEOUT if Instant::now() < deadline => continue,
-            _ => return Err(Error::Timeout("FT_ReadPipe")),
+            WAIT_TIMEOUT => continue,
+            _ => return Err(Error::Timeout("FT_ReadPipe").into()),
         }
     }
 }
@@ -53,7 +69,7 @@ impl Device<'_> {
         &self,
         buffer: &mut [u8],
         drain: Option<&Drain<'_>>,
-    ) -> Result<usize> {
+    ) -> InitResult<usize> {
         // SAFETY: self owns a live handle and borrows the DLL for this entire call.
         // There are no concurrent pipe operations or other outstanding requests.
         unsafe {
@@ -61,6 +77,17 @@ impl Device<'_> {
                 .io
                 .init_read
                 .run(self.handle, buffer, drain, self.api.abort)
+        }
+    }
+}
+
+impl InitError {
+    // Preserve the original error, but don't reset a handle after failed cleanup.
+    fn after_cleanup(self, success: bool) -> Self {
+        if success {
+            self
+        } else {
+            Self::Other(self.into())
         }
     }
 }
@@ -90,7 +117,7 @@ impl InitRead {
         buffer: &mut [u8],
         drain: Option<&Drain<'_>>,
         abort: unsafe extern "system" fn(Handle, u8) -> Status,
-    ) -> Result<usize> {
+    ) -> InitResult<usize> {
         let len = u32::try_from(buffer.len()).map_err(|_| Error::InvalidResponse)?;
         let mut ov = OVERLAPPED::default();
         let mut count = 0;
@@ -102,8 +129,8 @@ impl InitRead {
             && let Err(error) = drain.check()
         {
             // SAFETY: initialized successfully, no request submitted yet.
-            unsafe { (self.release)(handle, request) };
-            return Err(error);
+            let released = unsafe { (self.release)(handle, request) };
+            return Err(error.after_cleanup(released == 0));
         }
         let event = ov.hEvent;
         // SAFETY: No moves or accesses to ov or the output storage while pending.
@@ -115,19 +142,20 @@ impl InitRead {
                 buffer.as_mut_ptr(),
                 len,
                 &raw mut count,
-                request.cast(),
+                request,
             )
         };
         let mut forced = None;
         if matches!(code, PENDING | INCOMPLETE) {
+            let deadline = Instant::now() + Duration::from_millis(WAIT_MS.into());
             // SAFETY: D3XX owns this event until FT_ReleaseOverlapped below.
-            forced = unsafe { wait(event, drain) }.err();
-            if forced.is_some() {
+            if let Err(error) = unsafe { wait(event, deadline, drain) } {
                 // SAFETY: the request stays live across cancellation on its own endpoint.
-                unsafe { abort(handle, INPUT) };
+                forced = Some((error, unsafe { abort(handle, INPUT) }));
             }
             // An abort (even FT_OK) does not prove completion. Never unwind, return
             // or release any storage while Windows may still access it.
+            let mut poll = false;
             loop {
                 if forced.is_some()
                     // SAFETY: the event stays live even if cancellation failed.
@@ -136,20 +164,22 @@ impl InitRead {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     continue;
                 }
+                // After a spurious notification, poll without blocking past the deadline.
+                // Once cancelled we must wait for completion regardless of the deadline.
+                let blocking = i32::from(!poll || forced.is_some());
                 // SAFETY: same handle and stable request as submitted, writable count.
-                code = unsafe { (self.result)(handle, request, &raw mut count, 1) };
+                code = unsafe { (self.result)(handle, request, &raw mut count, blocking) };
                 if !matches!(code, PENDING | INCOMPLETE) {
                     break;
                 }
+                poll = true;
+                std::thread::sleep(Duration::from_millis(1));
                 if forced.is_none()
-                    && let Some(drain) = drain
-                    && let Err(error) = drain.check()
+                    && let Err(error) = wait_interval(Instant::now(), deadline, drain)
                 {
-                    forced = Some(error);
                     // SAFETY: still pending, with all submission storage retained.
-                    unsafe { abort(handle, INPUT) };
+                    forced = Some((error, unsafe { abort(handle, INPUT) }));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
         // SAFETY: submission failed, completed immediately, or completion was confirmed.
@@ -157,8 +187,12 @@ impl InitRead {
             unsafe { (self.release)(handle, request) },
             "FT_ReleaseOverlapped",
         );
-        if let Some(error) = forced {
-            return Err(error);
+        if let Some((error, aborted)) = forced {
+            // Completion may win the cancellation race. Only FT_OK, FT_TIMEOUT
+            // and FT_OPERATION_ABORTED are expected on a still usable handle.
+            return Err(
+                error.after_cleanup(aborted == 0 && release.is_ok() && matches!(code, 0 | 19 | 20))
+            );
         }
         let read = status(code, "D3XX bulk read");
         let empty = drain.is_some() && (code == 19 || (code == 0 && count == 0));
@@ -166,6 +200,11 @@ impl InitRead {
             // SAFETY: the owner still holds the same input pipe.
             let cleanup = status(unsafe { abort(handle, INPUT) }, "FT_AbortPipe");
             if !empty {
+                if code == 19 {
+                    return Err(
+                        InitError::ConfigTimeout.after_cleanup(cleanup.is_ok() && release.is_ok())
+                    );
+                }
                 read?;
             }
             cleanup?;
@@ -174,7 +213,7 @@ impl InitRead {
         }
         release?;
         if count > len {
-            return Err(Error::InvalidResponse);
+            return Err(Error::InvalidResponse.into());
         }
         Ok(count as usize)
     }

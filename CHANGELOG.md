@@ -1,5 +1,38 @@
 # 変更履歴
 
+## ponkan-device 0.3.0（未リリース）
+
+**破壊的変更**　Windows 11 x64 の D3XX を [WinUSB 版 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) に統一した。Windows 11 Arm64（MSVC）も同じ方式で Experimental として追加した。Windows Arm64 の実機取得・終了・再接続は未検証。
+
+### 0.2 系からの移行
+
+依存指定を `ponkan-device = "0.3"` に変更する。公開 API と Linux の実行条件は変わらない。
+
+Windows ではボードに `WU_FTD3XX_Driver` の WinUSB ドライバーを適用し、アプリの CPU に合う `FTD3XXWU.dll` を[実行ファイルの隣に配置する](README.md#実行環境)。旧 `FTD3XX.dll` は読み込まない。ドライバーの変更は同じボードを使う他のアプリにも影響し得る。WDF が必要な環境ではドライバーと 0.2 系を維持する。
+
+### Windows の接続と取得開始
+
+Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイトの `BOOLEAN` に合わせた。
+
+Windows でファームウェア選択後の構成応答に映像断片が混入し、接続が `Error::InvalidResponse` で失敗する問題を修正した。取得開始時に読み捨てる最大 2 件の断片には、Windows に限り最初の読み取りがゼロ長の場合も含める。
+
+Windows の `connect()` は、最初の排出が期限を超えた場合や最初の構成読み取りで D3XX がタイムアウトを返した場合に、[対象の USB ポートをリセット](docs/decisions/0023-winusb-port-reset.md)することがある。本体の電源が切れていても USB の再認識が起こり得る。既存の一時消失からの復旧も含めて、再初期化は 1 回の接続につき最大 1 回とする。
+
+### 検証範囲
+
+WinUSB 版 D3XX 1.4.0.6 の x64・Arm64 DLL で `FT_ResetDevicePort` を含む必須関数を確認した。
+
+| 環境 | 検査範囲 |
+| --- | --- |
+| Windows 11 x64 | 自動テストと文書テストに合格。実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
+| Windows 11 Arm64 | テストと全サンプルをクロスビルド。実 DLL での未接続試験と実機試験は未実施 |
+
+リセット条件と期限判定の変更後、Windows 11 x64 と N3DSXL.2 で[実機回帰試験](docs/requirements.md#winusb-移行時の公開条件)に合格した。WinUSB ドライバー 1.4.0.1 と `FTD3XXWU.dll` 1.4.0.6 を使用した。
+
+- 3,600 件を連続取得し、終了後に再列挙して 60 件を再取得した。上下画面の画素と左右 PCM の統計、時刻順を確認し、転送長エラーはなかった。
+- USB を接続したまま本体の電源を切ると、接続は排出のタイムアウトで終了し、再列挙できた。電源を入れた後は同じプロセスから USB を抜き差しせずに再接続し、映像と音声を取得できた。
+- 取得中に USB を抜くと読み取りエラーが返り、終了後の探索と列挙はともに 0 台となった。挿し直した後は再列挙、再接続、再取得に成功した。
+
 ## ponkan-device 0.2.0
 
 glibc を使う Linux x86_64 と Arm64 に対応した。**Linux は Experimental。両 CPU とも実機での映像・音声取得、終了、再接続は未検証。**
@@ -16,11 +49,11 @@ Linux ではアプリの CPU に合う [D3XX 1.1.8 と USB アクセス権](READ
 
 | 検査環境 | D3XX | 検査範囲 |
 | --- | --- | --- |
-| Windows 11、x64 | 自動テストでは不要 | 自動テスト 52 件に合格。0.2.0 での実機回帰試験は未実施 |
-| Ubuntu 24.04、WSL2、x86_64 | Linux x64 1.1.8 | 自動テスト 48 件に合格。実ライブラリでボード未接続時の列挙と転送設定の読み戻しを確認 |
-| 同環境でクロスビルド、QEMU で Arm64 を実行 | [FTDI 公式 Linux ARM v8 1.1.8](https://ftdichip.com/wp-content/uploads/2026/07/libftd3xx-linux-arm-v8-1.1.8.tgz) | 自動テスト 48 件に合格。実ライブラリでボード未接続時の列挙と転送設定の読み戻しを確認。Raspberry Pi での実行は未検証 |
+| Windows 11、x64 | 自動テストでは不要 | 自動テストに合格。0.2.0 での実機回帰試験は未実施 |
+| Ubuntu 24.04、WSL2、x86_64 | Linux x64 1.1.8 | 自動テストに合格。実ライブラリでボード未接続時の列挙と転送設定の読み戻しを確認 |
+| 同環境でクロスビルド、QEMU で Arm64 を実行 | [FTDI 公式 Linux ARM v8 1.1.8](https://ftdichip.com/wp-content/uploads/2026/07/libftd3xx-linux-arm-v8-1.1.8.tgz) | 自動テストに合格。実ライブラリでボード未接続時の列挙と転送設定の読み戻しを確認。Raspberry Pi での実行は未検証 |
 
-Arm64 版の配布ヘッダーと Rust 実装を照合し、関数の呼び出し規約と構造体のサイズ・フィールド位置が一致することを確認した。共有ライブラリは ELF64（AArch64）で、必須の 17 関数をすべて公開している。[PyD3XX 1.2.0](https://pypi.org/project/PyD3XX/1.2.0/) 同梱の Arm64 版と SHA-256 が一致した。
+Arm64 版の配布ヘッダーと Rust 実装を照合し、関数の呼び出し規約と構造体のサイズ・フィールド位置が一致することを確認した。共有ライブラリは ELF64（AArch64）で、必須の 17 関数をすべて公開している。
 
 ## ponkan-device 0.1.1
 
@@ -39,4 +72,4 @@ Windows x64 での初期化と再接続の安定性を改善した。公開 API 
 - ファームウェア選択後の待機中に USB 標準の GET_STATUS を送り、通信の空白を短くした。照会に失敗した場合は初期化を中止する。
 - 初期化中の FT_WritePipe 32 または FT_Create 3 の後に対象の消失と同一機器の復帰を確認した場合だけ、後始末から 2 秒以内に一度だけ再試行を開始する。
 
-[取得の設計](docs/capture.md)に各処理の期限とエラーを、[実機検証](investigations/README.md)に比較結果と未確認の範囲を記載した。
+[取得の設計](docs/capture.md)に各処理の期限とエラーを、[実機検証](https://github.com/niart120/ponkan-driver/blob/56b292959de99db45948831686feb7eab4de89b9/investigations/README.md)に比較結果と未確認の範囲を記載した。

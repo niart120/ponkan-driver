@@ -32,9 +32,9 @@ ponkan-device の非公開モジュールを OS ごとに選び、動的ロー�
 
 ## 短い転送の扱い
 
-要求長 555,008 バイトに対し、[Windows の連続取得](../../investigations/continuous-capture.md)で多かった PCM 547 組と映像の合計は 520,588 バイトになる。次の映像を読み足すと、要求長まで届いた場合は上限超過で転送を失い、受理範囲内で止まった場合は映像の一部を PCM として扱う恐れがある。Linux 版では USB 転送要求（URB）のバッファが満たされなかった時点で次のバッファを読まないように、FIFO 0 の `fStopReadingOnURBUnderrun` を有効にする。URB のサイズと個数は変更しない。
+要求長 555,008 バイトに対し、[Windows の連続取得](https://github.com/niart120/ponkan-driver/blob/56b292959de99db45948831686feb7eab4de89b9/investigations/continuous-capture.md)で多かった PCM 547 組と映像の合計は 520,588 バイトになる。次の映像を読み足すと、要求長まで届いた場合は上限超過で転送を失い、受理範囲内で止まった場合は映像の一部を PCM として扱う恐れがある。Linux 版では USB 転送要求（URB）のバッファが満たされなかった時点で次のバッファを読まないように、FIFO 0 の `fStopReadingOnURBUnderrun` を有効にする。URB のサイズと個数は変更しない。
 
-この設定が止めるのは URB 間の読み進みであり、基板のフレーム境界と一致するかは未確認。[実長が正常でも列がずれた例](../../investigations/initial-packet.md)があるため、実機では実長、PCM 組数、取得間隔に加えて上下画面の整列と音声の連続性を調べる。断片の連結や受理範囲の拡大で補わない。
+この設定が止めるのは URB 間の読み進みであり、基板のフレーム境界と一致するかは未確認。[実長が正常でも列がずれた例](https://github.com/niart120/ponkan-driver/blob/56b292959de99db45948831686feb7eab4de89b9/investigations/initial-packet.md)があるため、実機では実長、PCM 組数、取得間隔に加えて上下画面の整列と音声の連続性を調べる。断片の連結や受理範囲の拡大で補わない。
 
 ### 設定と開閉の競合
 

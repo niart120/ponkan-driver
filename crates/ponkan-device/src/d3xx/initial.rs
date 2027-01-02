@@ -1,5 +1,7 @@
 //! 初期化の排出期限と構成応答の上限は両 OS で共通。
-use super::{AtomicBool, Device, Duration, Error, Result, check_stop};
+use super::{
+    AtomicBool, Device, Duration, Error, InitResult, Result, check_stop, platform::DRAIN_TIMEOUT,
+};
 use std::time::Instant;
 
 pub(super) const DRAIN_LIMIT: Duration = Duration::from_millis(750);
@@ -9,15 +11,18 @@ pub(super) struct Drain<'a> {
 }
 
 impl Drain<'_> {
-    pub(super) fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> InitResult<()> {
         check_stop(self.stop)?;
         if Instant::now() >= self.deadline {
-            return Err(Error::Timeout("drain"));
+            return Err(DRAIN_TIMEOUT);
         }
         Ok(())
     }
 
-    pub(super) fn until_empty(&self, mut read: impl FnMut() -> Result<usize>) -> Result<()> {
+    pub(super) fn until_empty(
+        &self,
+        mut read: impl FnMut() -> InitResult<usize>,
+    ) -> InitResult<()> {
         loop {
             self.check()?;
             if read()? == 0 {
@@ -41,7 +46,7 @@ fn copy_config(packet: &[u8], response: &mut [u8; 16]) -> Result<usize> {
 }
 
 impl Device<'_> {
-    pub(super) fn drain(&self, stop: &AtomicBool, start: Instant) -> Result<()> {
+    pub(super) fn drain(&self, stop: &AtomicBool, start: Instant) -> InitResult<()> {
         let drain = Drain {
             deadline: start + DRAIN_LIMIT,
             stop,
@@ -50,10 +55,11 @@ impl Device<'_> {
         drain.until_empty(|| self.read_initial(&mut buffer, Some(&drain)))
     }
 
-    pub(super) fn read_config(&self, buffer: &mut [u8; 16]) -> Result<usize> {
+    pub(super) fn read_config(&self, buffer: &mut [u8; 16]) -> InitResult<usize> {
         let mut packet = [0; CONFIG_TRANSFER];
         let n = self.read_initial(&mut packet, None)?;
-        copy_config(&packet[..n], buffer)
+        let len = copy_config(&packet[..n], buffer)?;
+        Ok(len)
     }
 }
 
@@ -79,6 +85,11 @@ mod tests {
         }
     }
 
+    fn drain_result(result: InitResult<()>) -> Result<()> {
+        result?;
+        Ok(())
+    }
+
     #[test]
     fn drain_stops_before_another_read_or_accepting_late_cleanup() {
         for n in [0, 1] {
@@ -91,9 +102,9 @@ mod tests {
                 stop.store(true, Ordering::Release);
                 Ok(n)
             });
-            assert!(matches!(result, Err(Error::Stopped)));
+            assert!(matches!(drain_result(result), Err(Error::Stopped)));
             assert!(matches!(
-                drain.until_empty(|| unreachable!()),
+                drain_result(drain.until_empty(|| unreachable!())),
                 Err(Error::Stopped)
             ));
             let stop = AtomicBool::new(false);
@@ -105,9 +116,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
                 Ok(n)
             });
-            assert!(matches!(result, Err(Error::Timeout("drain"))));
+            assert!(matches!(drain_result(result), Err(Error::Timeout("drain"))));
             assert!(matches!(
-                drain.until_empty(|| unreachable!()),
+                drain_result(drain.until_empty(|| unreachable!())),
                 Err(Error::Timeout("drain"))
             ));
         }
@@ -127,6 +138,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
             Ok(8190)
         });
-        assert!(matches!(result, Err(Error::Timeout("drain"))));
+        assert!(matches!(drain_result(result), Err(Error::Timeout("drain"))));
     }
 }

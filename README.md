@@ -4,7 +4,7 @@ Loopy 製 new 3DS XL キャプチャボード（`N3DSXL` / `N3DSXL.2`）から�
 
 取得開始後の再接続、欠落補完、再生周期や遅延の制御、音声の再標本化、配信や仮想入力は対象外です。必要に応じて利用側で実装してください。
 
-**Linux 対応は Experimental です。** x86_64 と Arm64（glibc）を対象としています。Linux 実機での映像・音声取得、終了、再接続は未検証です。[検証範囲と制約](CHANGELOG.md)を確認してください。
+**Windows Arm64 と Linux（x86_64・Arm64）は Experimental です。** これらの環境では実機による映像・音声取得、終了、再接続は未検証です。[検証範囲と制約](CHANGELOG.md)を確認してください。
 
 ## 導入
 
@@ -70,9 +70,9 @@ Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台で�
 |---|---|
 | 機器の探索 | OS の USB 一覧を取得できない場合は `Error::Discovery` を返します。探索に成功して候補がなければ空の一覧を返します。 |
 | 列挙や接続の競合 | 同じ `ponkan-device` 内で列挙・接続準備・取得・後始末の最中に `enumerate()` や `connect()` を呼ぶと、対象機器を問わず直ちに `Error::Busy` を返します。接続時に対象が見つからない場合は `Error::Disconnected` を返します。 |
-| 初期化中の一時消失 | Windows は[再試行の条件](docs/decisions/0008-initialization-recovery.md)を満たす場合に限り、後始末から 2 秒以内に一度だけ再試行を開始します。Linux は初回の失敗を返します。 |
+| 初期化中の復旧 | Windows では最初の排出が期限を超えた場合や、最初の構成読み取りで D3XX がタイムアウトを返した場合に [USB ポートをリセットする場合](docs/decisions/0023-winusb-port-reset.md)があります。本体の電源が切れていても機器が一覧から一時的に消えることがあります。一時消失からの復旧も含め、再試行は接続ごとに最大 1 回です。Linux は初回の失敗を返します。 |
 | 接続のタイムアウト | `connect()` は取得スレッド起動後、再試行を含めて最長 4 秒間、準備完了を待ちます。`Error::Timeout("connect")` が返っても、後始末が終わるまで新たな列挙と接続は `Error::Busy` になります。ドライバーが復帰しなければアプリの再起動が必要になる場合があります。 |
-| 取得開始時の断片 | 最初の有効転送までに届く 1～518,399 バイトの転送を、接続ごとに最大 2 件読み捨てます。 |
+| 取得開始時の断片 | 最初の有効転送までに届く 1～518,399 バイトの転送を、接続ごとに最大 2 件読み捨てます。Windows では最初の読み取りがゼロ長の場合もこの 2 件に含めます。 |
 | 読み取りエラー | `Error::Packet` と `Error::WaitTimeout` では、接続を保ったまま次の `read()` を呼べます。それ以外のエラーでは必要に応じて再接続してください。 |
 | 取得終了 | `Device` を破棄するか `disconnect()` を実行すると、取得を停止して USB 接続の解放を待ちます。 |
 
@@ -82,10 +82,14 @@ Windows と Linux のどちらでも、同時接続は 1 プロセス 1 台で�
 
 D3XX は実行時に読み込みます。ビルド時には不要で、本リポジトリには同梱していません。取得前にボードを使用する他のアプリを閉じ、3DS 本体の電源を入れてください。
 
-### Windows 11 x64
+### Windows 11 x64・Arm64（WinUSB）
 
-- **FTDI D3XX ドライバー（x64 版 1.3.0.10 以上）**: [FTDI の配布ページ](https://ftdichip.com/drivers/d3xx-drivers/) からインストールしてください。デバイスマネージャーの「ドライバー」タブでバージョンを確認できます。
-- **`FTD3XX.dll`（x64 版）**　実行ファイルと同じフォルダー、または Windows の System32 に配置してください。同期・非同期の読み取りに加え、[初期化時の USB 状態照会](docs/decisions/0013-firmware-status.md)に `FT_ControlTransfer` が必要です。
+ponkan-device 0.3 系では [FTDI の WinUSB 版 D3XX 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) を使います。Arm64 の対象は `aarch64-pc-windows-msvc` です。
+
+1. ボードに `WU_FTD3XX_Driver` の WinUSB ドライバーを適用します。
+2. アプリの CPU に合わせて `WU_FTD3XXLib/Dynamic` の `x64` または `ARM64` から `FTD3XXWU.dll` を実行ファイルと同じフォルダーに配置します。
+
+`FTD3XXWU.dll` の検索先は実行ファイルのフォルダーと System32 です。サンプルを `cargo run --release` で実行する場合、既定の配置先は `target/release/examples/` です。旧ドライバーからの移行手順は[変更履歴](CHANGELOG.md)を参照してください。
 
 ### Linux（Experimental）
 

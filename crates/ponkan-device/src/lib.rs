@@ -1,8 +1,9 @@
 //! Ponkan 取得 API。利用可能な機器を [enumerate] で選び、
 //! [DeviceInfo::connect] の後に [Device::read] で一転送ずつ受け取る。
 //!
-//! Windows 11 x64 と Linux（glibc の x86_64・Arm64）を対象とする。
-//! Linux は Experimental。実機での取得、終了、再接続は未検証。
+//! Windows 11 と Linux（glibc）の x86_64・Arm64 を対象とする。
+//! Windows では WinUSB 版 D3XX の FTD3XXWU.dll を使う。
+//! Windows Arm64 と Linux は Experimental。これらの環境での実機取得、終了、再接続は未検証。
 //!
 //! 同時接続は 1 プロセス 1 台。接続中も [discover] で切り替え先を探せる。
 //! [Device::disconnect] の完了後に [enumerate] で接続先を確認する。
@@ -10,6 +11,7 @@
 
 #[cfg(not(any(
     all(windows, target_arch = "x86_64"),
+    all(windows, target_arch = "aarch64", target_env = "msvc"),
     all(
         target_os = "linux",
         target_env = "gnu",
@@ -17,7 +19,9 @@
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
-compile_error!("ponkan-device supports Windows x64 or Linux GNU on x86_64 and aarch64");
+compile_error!(
+    "ponkan-device supports Windows x64, Windows Arm64 MSVC or Linux GNU on x86_64 and aarch64"
+);
 
 mod clock;
 mod d3xx;
@@ -141,8 +145,11 @@ impl DeviceInfo {
 
     /// この機器を開き、初期化の完了を待ってから連続取得を開始する。
     ///
-    /// Windows で初期化中に FT_WritePipe が 32 または FT_Create が 3 を返し、固有のシリアルを
-    /// 持つ機器が一度消えて再出現した場合に限り、2 秒以内に一度だけ再試行する。
+    /// Windows では固有のシリアルを持つ機器で、最初の排出の期限切れか
+    /// 最初の構成読み取りで D3XX のタイムアウトが発生すると、USB ポートを一度だけ
+    /// リセットすることがある。本体の電源が切れていても機器が一覧から一時的に消え得る。
+    /// リセット成功時、または FT_WritePipe が 32 か FT_Create が 3 を返したときに、
+    /// 対象の消失と再出現を確認できれば、後始末から 2 秒以内に一度だけ再試行する。
     /// 再試行の失敗時は最初のエラーを返す。準備待ちの期限は延長しない。
     /// Linux では初期化を再試行しない。
     ///
@@ -153,7 +160,7 @@ impl DeviceInfo {
     /// スレッドの起動、D3XX ライブラリの読み込み、対象の再確認、初期化に失敗すると返す。
     /// ファームウェア選択後の USB 状態照会に失敗すると接続を中止する。
     /// 応答が 2 バイトでなければ [Error::InvalidResponse] を返す。
-    /// 初期化時に残留データの排出が 750 ms 以内に完了しなければ
+    /// 初期化時に残留データの排出が 750 ms 以内に完了せず、復旧できなければ
     /// `Timeout("drain")` になる。個別の読み取りは先にタイムアウトすることがある。
     /// 取得スレッドの起動後、4 秒以内に準備が完了しなければ [Error::Timeout] を返す。
     /// 後始末が終わるまで、新たな列挙と接続は [Error::Busy] になる。
@@ -256,15 +263,18 @@ impl Pipe {
     fn receive(self, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
         self.ready.send(()).map_err(|_| Error::Stopped)?;
         // Capture can start partway through a frame. Reuse the same buffer until
-        // the first complete transfer or the two-fragment limit (ADR 0014).
+        // the first complete transfer or the two-fragment limit (ADR 0014, 0022).
         let mut remaining = 2;
+        let mut allow_empty = d3xx::ALLOW_EMPTY_FIRST_READ;
         for mut data in self.free {
             let len = loop {
                 if self.stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 let len = read(&mut data)?;
-                if remaining > 0 && (1..VIDEO_BYTES).contains(&len) {
+                let fragment = len < VIDEO_BYTES && (len != 0 || allow_empty);
+                allow_empty = false;
+                if remaining > 0 && fragment {
                     remaining -= 1;
                     continue;
                 }
@@ -345,7 +355,8 @@ impl Device {
 
     /// 次の転送を待ち、内部の再利用領域に復号する。
     /// 接続後、最初の有効な転送までに届く 1～518,399 バイトの転送を
-    /// 接続ごとに最大 2 件読み捨てる。完了キューの待機は読み捨てを含めて 1 秒。
+    /// 接続ごとに最大 2 件読み捨てる。Windows では先頭の 1 件がゼロ長ならその分も含める。
+    /// 完了キューの待機は読み捨てを含めて 1 秒。
     /// [Error::WaitTimeout] の場合は接続を維持したまま再度待てる。
     ///
     /// # Errors

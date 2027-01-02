@@ -1,9 +1,10 @@
-//! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
-use crate::d3xx::{Api, AtomicBool, DeviceInfo, Duration, Entry, Error, Ordering, Result};
+//! ADR 0008, 0010, 0023: retry once after disappearance and unique reappearance.
+use super::InitError;
+use crate::d3xx::{Api, AtomicBool, Device, DeviceInfo, Duration, Entry, Error, Ordering, Result};
 use std::{ffi::CString, time::Instant};
 
 #[derive(Default)]
-pub(super) struct Inventory {
+struct Inventory {
     available: Vec<DeviceInfo>,
     excluded: Vec<CString>,
     only_blank_busy: bool,
@@ -11,7 +12,17 @@ pub(super) struct Inventory {
 }
 
 impl Api {
-    pub(super) fn inventory(&self) -> Result<Inventory> {
+    pub(crate) fn connect(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+        connect(
+            candidate,
+            self.inventory()?,
+            stop,
+            || self.inventory(),
+            |reset| self.open_initialized(candidate, stop, reset),
+        )
+    }
+
+    fn inventory(&self) -> Result<Inventory> {
         let mut found = Inventory::default();
         found.available = self.scan(|count, entry| found.exclude(count, entry))?;
         Ok(found)
@@ -74,12 +85,48 @@ impl Inventory {
     }
 }
 
-pub(super) fn connect<T>(
+pub(super) enum PortReset {
+    Disabled,
+    Allowed,
+    Sent,
+}
+
+impl PortReset {
+    pub(super) fn on_spi_error(
+        &mut self,
+        error: &InitError,
+        stop: &AtomicBool,
+        reset: impl FnOnce() -> bool,
+    ) {
+        if matches!(self, Self::Allowed)
+            && matches!(error, InitError::DrainTimeout | InitError::ConfigTimeout)
+            && !stop.load(Ordering::Acquire)
+        {
+            *self = if reset() { Self::Sent } else { Self::Disabled };
+        }
+    }
+}
+
+// These statuses only warrant checking for disappearance. Neither proves a disconnect.
+fn should_check_removal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::D3xx {
+            function: super::WRITE,
+            code: 32, // FT_OTHER_ERROR
+        } | Error::D3xx {
+            function: "FT_Create",
+            code: 3, // FT_DEVICE_NOT_OPENED
+        }
+    )
+}
+
+fn connect<T>(
     target: &DeviceInfo,
     initial: Inventory,
     stop: &AtomicBool,
     mut scan: impl FnMut() -> Result<Inventory>,
-    mut initialize: impl FnMut() -> Result<T>,
+    mut initialize: impl FnMut(&mut PortReset) -> Result<T>,
 ) -> Result<T> {
     crate::d3xx::check_target(
         target,
@@ -87,18 +134,14 @@ pub(super) fn connect<T>(
         initial.excluded.contains(&target.serial),
     )?;
     let unique = initial.presence(target) == Presence::Unique;
+    let mut reset = if unique {
+        PortReset::Allowed
+    } else {
+        PortReset::Disabled
+    };
     // initialize owns the first handle. Its Drop finishes before the window starts.
-    let first = match initialize() {
-        Err(
-            e @ Error::D3xx {
-                function: "FT_WritePipe",
-                code: 32,
-            }
-            | e @ Error::D3xx {
-                function: "FT_Create",
-                code: 3,
-            },
-        ) if unique => e,
+    let first = match initialize(&mut reset) {
+        Err(e) if unique && (matches!(reset, PortReset::Sent) || should_check_removal(&e)) => e,
         result => return result,
     };
     let start = Instant::now();
@@ -117,7 +160,7 @@ pub(super) fn connect<T>(
     {
         return Err(first);
     }
-    initialize().map_err(|_| first)
+    initialize(&mut PortReset::Disabled).map_err(|_| first)
 }
 
 fn reappeared(
@@ -242,7 +285,7 @@ mod tests {
                 visible(),
                 &AtomicBool::new(false),
                 || Ok(scans.next().unwrap()),
-                || attempts.next().unwrap(),
+                |_| attempts.next().unwrap(),
             );
             assert_eq!(result.unwrap(), 42);
             assert_eq!(attempts.len(), 0);
@@ -251,12 +294,77 @@ mod tests {
     }
 
     #[test]
-    fn no_polling_for_other_errors_or_anonymous_targets() {
+    fn spi_timeouts_reset_then_retry_only_once() {
+        for succeeds in [true, false] {
+            let stop = AtomicBool::new(false);
+            let mut scans = [Inventory::default(), visible()].into_iter();
+            let mut resets = 0;
+            let mut attempts = 0;
+            let result = connect(
+                &board("one"),
+                visible(),
+                &stop,
+                || Ok(scans.next().unwrap()),
+                |reset| {
+                    attempts += 1;
+                    if attempts == 2 && succeeds {
+                        return Ok(());
+                    }
+                    let error = if attempts == 1 && !succeeds {
+                        InitError::ConfigTimeout
+                    } else {
+                        InitError::DrainTimeout
+                    };
+                    reset.on_spi_error(&error, &stop, || {
+                        resets += 1;
+                        true
+                    });
+                    Err(error.into())
+                },
+            );
+            assert_eq!((attempts, resets, scans.len()), (2, 1, 0));
+            if succeeds {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Timeout("D3XX bulk read"))));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_reset_or_stop_keeps_timeout_without_polling() {
+        for stopped in [false, true] {
+            let stop = AtomicBool::new(false);
+            let mut calls = 0;
+            let result: Result<()> = connect(
+                &board("one"),
+                visible(),
+                &stop,
+                || panic!("unexpected scan"),
+                |reset| {
+                    stop.store(stopped, Ordering::Release);
+                    let error = InitError::DrainTimeout;
+                    reset.on_spi_error(&error, &stop, || {
+                        calls += 1;
+                        false
+                    });
+                    Err(error.into())
+                },
+            );
+            assert!(matches!(result, Err(Error::Timeout("drain"))));
+            assert_eq!(calls, usize::from(!stopped));
+        }
+    }
+
+    #[test]
+    fn no_polling_for_other_errors_or_uncertain_identity() {
         for error in [
             Error::D3xx {
                 function: "FT_ControlTransfer",
                 code: 32,
             },
+            Error::Timeout("drain"),
+            Error::Timeout("D3XX bulk read"),
             Error::Timeout("FT_ControlTransfer"),
             Error::D3xx {
                 function: "D3XX bulk read",
@@ -271,6 +379,7 @@ mod tests {
                 code: 3,
             },
             Error::Timeout("FT_ReadPipe"),
+            Error::Timeout("FT_WritePipe"),
             Error::Disconnected,
             Error::InvalidResponse,
         ] {
@@ -280,21 +389,36 @@ mod tests {
                 visible(),
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
-                || Err(error.take().unwrap()),
+                |reset| {
+                    let error = InitError::Other(error.take().unwrap());
+                    reset.on_spi_error(&error, &AtomicBool::new(false), || {
+                        panic!("unexpected reset")
+                    });
+                    Err(error.into())
+                },
             );
             assert!(result.is_err());
         }
-        let result: Result<()> = connect(
-            &board(""),
-            Inventory {
-                available: vec![board("")],
-                ..Inventory::default()
-            },
-            &AtomicBool::new(false),
-            || panic!("unexpected scan"),
-            || Err(write_error()),
-        );
-        assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+        let anonymous = Inventory {
+            available: vec![board("")],
+            ..Inventory::default()
+        };
+        // A busy row with no identity permits the first open but rules out a retry.
+        let mut unknown_busy = visible();
+        unknown_busy.excluded.push(CString::default());
+        for (target, initial) in [(board(""), anonymous), (board("one"), unknown_busy)] {
+            let result: Result<()> = connect(
+                &target,
+                initial,
+                &AtomicBool::new(false),
+                || panic!("unexpected scan"),
+                |reset| {
+                    assert!(matches!(reset, PortReset::Disabled));
+                    Err(write_error())
+                },
+            );
+            assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
+        }
     }
 
     #[test]
@@ -309,7 +433,7 @@ mod tests {
                 initial,
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
-                || panic!("unexpected open"),
+                |_| panic!("unexpected open"),
             );
             assert!(matches!(result, Err(Error::Disconnected)));
         }
@@ -345,7 +469,7 @@ mod tests {
                 visible(),
                 &AtomicBool::new(false),
                 || scan.take().unwrap(),
-                || Err(error.take().unwrap()),
+                |_| Err(error.take().unwrap()),
             );
             assert!(matches!(
                 result,
@@ -375,7 +499,7 @@ mod tests {
                 stop.store(true, Ordering::Release);
                 Ok(visible())
             },
-            || Err(first.take().unwrap()),
+            |_| Err(first.take().unwrap()),
         );
         assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
         assert_eq!(scans, 2);
@@ -397,7 +521,12 @@ mod tests {
             visible(),
             &AtomicBool::new(false),
             || Ok(scans.next().unwrap()),
-            || Err(errors.next().unwrap()),
+            |reset| {
+                if errors.len() == 1 {
+                    assert!(matches!(reset, PortReset::Disabled));
+                }
+                Err(errors.next().unwrap())
+            },
         );
         assert_eq!(errors.len(), 0);
         assert!(matches!(

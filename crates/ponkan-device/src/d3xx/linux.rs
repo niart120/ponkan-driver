@@ -6,8 +6,14 @@ use super::{
 };
 
 pub(crate) const LIBRARY_NAME: &str = "libftd3xx.so";
+pub(crate) const ALLOW_EMPTY_FIRST_READ: bool = false;
+pub(super) const DRAIN_BEFORE_FIRMWARE_QUERY: bool = false;
 pub(super) const WRITE: &str = "FT_WritePipeEx";
-pub(super) type Bool = u32;
+type Bool = u32;
+pub(super) type StreamFlag = Bool;
+
+pub(super) type InitResult<T> = Result<T>;
+pub(super) const DRAIN_TIMEOUT: Error = Error::Timeout("drain");
 
 const FIFO: u8 = 0;
 const TIMEOUT_MS: u32 = 200;
@@ -116,7 +122,12 @@ impl Api {
             self.scan(|_, entry| serial_excluded |= entry.serial == candidate.serial())?;
         super::check_target(candidate, &available, serial_excluded)?;
         let mut device = self.open_checked(candidate, stop)?;
-        device.initialize(stop)?;
+        device.initialize_spi(stop)?;
+        device.select_firmware(stop)?;
+        device.set_stream()?;
+        device.abort(INPUT)?;
+        check_stop(stop)?;
+        device.set_stream()?;
         device.set_read_timeout(TIMEOUT_MS)?;
         Ok(device)
     }
@@ -156,7 +167,7 @@ impl Device<'_> {
                     .deadline
                     .saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
-                    return Err(Error::Timeout("drain"));
+                    return Err(DRAIN_TIMEOUT);
                 }
                 remaining
                     .as_nanos()

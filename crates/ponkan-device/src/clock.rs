@@ -7,7 +7,7 @@ pub(super) fn now() -> u64 {
 
     static FREQUENCY: OnceLock<i64> = OnceLock::new();
     let mut count = 0;
-    // SAFETY: count は書き込み可能な i64。Windows 11 x64 は QPC をサポートする。
+    // SAFETY: count は書き込み可能な i64。Windows 11 は QPC をサポートする。
     unsafe { QueryPerformanceCounter(&mut count) };
     let frequency = *FREQUENCY.get_or_init(|| {
         let mut frequency = 0;

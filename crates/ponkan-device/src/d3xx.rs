@@ -20,8 +20,8 @@ use linux as platform;
 
 use crate::{DeviceInfo, Error, PRODUCTS, Result, VID, supported_product};
 use libloading::Library;
-use platform::Bool;
-pub(super) use platform::LIBRARY_NAME;
+pub(super) use platform::{ALLOW_EMPTY_FIRST_READ, LIBRARY_NAME};
+use platform::{InitResult, StreamFlag};
 use ponkan_core::protocol::TRANSFER_BYTES;
 
 const INPUT: u8 = 0x82;
@@ -125,7 +125,7 @@ pub(super) struct Api {
     string: unsafe extern "system" fn(Handle, u8, *mut StringDescriptor) -> Status,
     control: firmware::ControlTransfer,
     abort: unsafe extern "system" fn(Handle, u8) -> Status,
-    stream: unsafe extern "system" fn(Handle, Bool, Bool, u8, u32) -> Status,
+    stream: unsafe extern "system" fn(Handle, StreamFlag, StreamFlag, u8, u32) -> Status,
     io: platform::Io,
     _library: Library,
 }
@@ -264,7 +264,7 @@ pub(super) struct Device<'a> {
 }
 
 impl Device<'_> {
-    fn initialize(&mut self, stop: &AtomicBool) -> Result<()> {
+    fn initialize_spi(&self, stop: &AtomicBool) -> InitResult<()> {
         let check = || check_stop(stop);
         check()?;
         self.write(SPI_ON)?;
@@ -278,18 +278,28 @@ impl Device<'_> {
         self.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
         let mut config = [0; 16];
         if self.read_config(&mut config)? == 0 {
-            return Err(Error::InvalidResponse);
+            Err(Error::InvalidResponse)?;
         }
         check()?;
         self.write(&[0x80, 0x01, 0xab, 0])?;
         self.write(SPI_OFF)?;
+        Ok(())
+    }
 
+    fn select_firmware(&self, stop: &AtomicBool) -> Result<()> {
+        let check = || check_stop(stop);
+        check()?;
         self.write(SPI_ON)?;
         self.write(&[0x43, 0, 0, 0])?;
         self.wait_for_firmware(stop)?;
         self.write(SPI_OFF)?;
         self.write(SPI_ON)?;
+        // WinUSB can still deliver video queued during the firmware switch (ADR 0022).
+        if platform::DRAIN_BEFORE_FIRMWARE_QUERY {
+            self.drain(stop, std::time::Instant::now())?;
+        }
         self.write(&[0x98, 0x05, 0x9f, 0])?;
+        let mut config = [0; 16];
         let length = self.read_config(&mut config)?;
         self.write(SPI_OFF)?;
         if length < 4 {
@@ -306,13 +316,7 @@ impl Device<'_> {
             self.write(SPI_OFF)?;
         }
 
-        check()?;
-        self.set_stream()?;
-        self.configured = true;
-        self.abort(INPUT)?;
-        check()?;
-        self.set_stream()?;
-        Ok(())
+        check()
     }
 
     // Recheck the *opened* device. Enumeration indices can change on unplug, and even a
@@ -352,12 +356,15 @@ impl Device<'_> {
         )
     }
 
-    fn set_stream(&self) -> Result<()> {
-        // SAFETY: handle is live, only INPUT is selected, and size is the 2D transfer length.
+    fn set_stream(&mut self) -> Result<()> {
         status(
+            // SAFETY: handle is live, only INPUT is selected, and size is the 2D transfer length.
             unsafe { (self.api.stream)(self.handle, 0, 0, INPUT, TRANSFER_BYTES as u32) },
             "FT_SetStreamPipe",
-        )
+        )?;
+        // Drop must abort input even if a later setup step fails.
+        self.configured = true;
+        Ok(())
     }
 }
 

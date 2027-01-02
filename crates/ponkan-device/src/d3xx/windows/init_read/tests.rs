@@ -9,11 +9,20 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent},
 };
 
+mod reset;
+
 #[derive(Default)]
 struct Fake {
     submit: Status,
     completion: Status,
+    incomplete_until_abort: bool,
+    aborted: bool,
     abort_status: Status,
+    release_status: Status,
+    config_timeout: Option<reset::ConfigTimeout>,
+    config_reads: usize,
+    expire_drain: Option<usize>,
+    drains: usize,
     empty: bool,
     stop_on_submit: Option<std::sync::Arc<AtomicBool>>,
     ready: bool,
@@ -28,16 +37,20 @@ impl Fake {
             stop: &stop,
             deadline: Instant::now() + DRAIN_LIMIT,
         };
-        self.run_with(drain.then_some(&context))
+        self.run_with(drain.then_some(&context)).map_err(Into::into)
     }
 
-    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> Result<usize> {
-        let api = InitRead {
+    fn api() -> InitRead {
+        InitRead {
             init,
             read,
             result,
             release,
-        };
+        }
+    }
+
+    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> InitResult<usize> {
+        let api = Self::api();
         // SAFETY: the callbacks below use this fake exclusively for this request.
         unsafe { api.run(ptr::from_mut(self).cast(), &mut [0; 16], drain, abort) }
     }
@@ -48,6 +61,7 @@ unsafe extern "system" fn init(h: Handle, ov: *mut OVERLAPPED) -> Status {
     unsafe {
         let fake = &mut *h.cast::<Fake>();
         fake.calls.push("init");
+        fake.aborted = false;
         fake.event = CreateEventW(ptr::null(), 1, i32::from(fake.ready), ptr::null());
         (*ov).hEvent = fake.event;
         if fake.event.is_null() { 32 } else { 0 }
@@ -60,7 +74,7 @@ unsafe extern "system" fn read(
     _: *mut u8,
     _: u32,
     count: *mut u32,
-    _: Handle,
+    _: *mut OVERLAPPED,
 ) -> Status {
     // SAFETY: both pointers are live for this synchronous callback.
     unsafe {
@@ -74,10 +88,24 @@ unsafe extern "system" fn read(
     }
 }
 
-unsafe extern "system" fn result(h: Handle, _: *mut OVERLAPPED, count: *mut u32, _: i32) -> Status {
+unsafe extern "system" fn result(
+    h: Handle,
+    _: *mut OVERLAPPED,
+    count: *mut u32,
+    wait: i32,
+) -> Status {
     // SAFETY: run owns the fake and result storage until this callback returns.
     unsafe {
         let fake = &mut *h.cast::<Fake>();
+        if fake.incomplete_until_abort && !fake.aborted {
+            // Bound the fake even if the implementation stops checking the deadline.
+            if fake.calls.len() > 1024 {
+                return 32;
+            }
+            fake.calls
+                .push(if wait == 0 { "poll" } else { "incomplete" });
+            return INCOMPLETE;
+        }
         fake.calls.push("result");
         *count = if fake.empty { 0 } else { 8 };
         fake.completion
@@ -88,6 +116,7 @@ unsafe extern "system" fn abort(h: Handle, pipe: u8) -> Status {
     // SAFETY: the fake is live, and the pending case still owns its event.
     unsafe {
         let fake = &mut *h.cast::<Fake>();
+        fake.aborted = pipe == INPUT;
         fake.calls
             .push(if pipe == INPUT { "abort" } else { "wrong pipe" });
         if !fake.event.is_null() {
@@ -104,8 +133,92 @@ unsafe extern "system" fn release(h: Handle, _: *mut OVERLAPPED) -> Status {
         fake.calls.push("release");
         CloseHandle(fake.event);
         fake.event = ptr::null_mut();
+        fake.release_status
     }
-    0
+}
+
+#[test]
+fn incomplete_after_notification_preserves_deadline_before_driver_timeout() {
+    let mut fake = Fake {
+        submit: PENDING,
+        ready: true,
+        incomplete_until_abort: true,
+        completion: 19,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        fake.run(false),
+        Err(Error::Timeout("FT_ReadPipe"))
+    ));
+    assert!(
+        fake.calls
+            .starts_with(&["init", "submit", "incomplete", "poll"])
+    );
+    assert!(
+        fake.calls[3..fake.calls.len() - 3]
+            .iter()
+            .all(|&call| call == "poll")
+    );
+    assert!(fake.calls.ends_with(&["abort", "result", "release"]));
+}
+
+#[test]
+fn late_wakeup_uses_the_first_deadline_and_stop_takes_priority() {
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    let drain = Drain {
+        stop: &stop,
+        deadline: start + DRAIN_LIMIT,
+    };
+    let ms = Duration::from_millis;
+    let now = start + ms(752);
+    for (read_ms, expected) in [(749, "FT_ReadPipe"), (750, "drain"), (751, "drain")] {
+        let deadline = start + ms(read_ms);
+        let left = wait_interval(start + ms(748), deadline, Some(&drain)).unwrap();
+        assert_eq!(left, ms(read_ms.min(750) - 748));
+        assert!(matches!(
+            wait_interval(now, deadline, Some(&drain)).map_err(Error::from),
+            Err(Error::Timeout(name)) if name == expected
+        ));
+    }
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        wait_interval(now, start + ms(749), Some(&drain)).map_err(Error::from),
+        Err(Error::Stopped)
+    ));
+}
+
+#[test]
+fn forced_drain_keeps_timeout_but_rejects_unusable_handles() {
+    let stop = AtomicBool::new(false);
+    for (completion, abort_status, release_status, can_reset) in [
+        (0, 0, 0, true),
+        (19, 0, 0, true),
+        (20, 0, 0, true),
+        (20, 32, 0, false),
+        (20, 0, 32, false),
+        (1, 0, 0, false),
+        (2, 0, 0, false),
+        (3, 0, 0, false),
+        (30, 0, 0, false),
+        (32, 0, 0, false),
+    ] {
+        let mut fake = Fake {
+            submit: PENDING,
+            completion,
+            abort_status,
+            release_status,
+            ..Fake::default()
+        };
+        let drain = Drain {
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_millis(100),
+        };
+        let error = fake.run_with(Some(&drain)).unwrap_err();
+        assert_eq!(matches!(error, InitError::DrainTimeout), can_reset);
+        assert!(matches!(Error::from(error), Error::Timeout("drain")));
+        assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
+    }
 }
 
 #[test]
@@ -176,7 +289,7 @@ fn pending_drain_is_cancelled_and_reaped_on_stop_or_deadline() {
             stop: &stop,
             deadline: Instant::now() + Duration::from_millis(100),
         };
-        let result = fake.run_with(Some(&drain));
+        let result = fake.run_with(Some(&drain)).map_err(Error::from);
         if requested {
             assert!(matches!(result, Err(Error::Stopped)));
         } else {

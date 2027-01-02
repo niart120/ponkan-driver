@@ -2,7 +2,7 @@
 
 ## 根拠
 
-[実機の USB トレース](../../investigations/read-timeout.md) で、構成応答の要求長 16 バイトがそのまま USB スタックに渡り、最大パケット長 512 バイトの入力で USBD_STATUS_BABBLE_DETECTED が発生した。機器が実際に送ろうとした長さは分からない。
+[実機の USB トレース](https://github.com/niart120/ponkan-driver/blob/56b292959de99db45948831686feb7eab4de89b9/investigations/read-timeout.md) で、構成応答の要求長 16 バイトがそのまま USB スタックに渡り、最大パケット長 512 バイトの入力で USBD_STATUS_BABBLE_DETECTED が発生した。機器が実際に送ろうとした長さは分からない。
 
 Microsoft は[入力要求の長さを最大パケット長の倍数にする](https://learn.microsoft.com/windows-hardware/drivers/usbcon/usb-bandwidth-allocation#maximum-packet-size-restriction-on-read-transfer-buffers)よう案内している。[バルク転送の最大パケット長](https://learn.microsoft.com/windows-hardware/drivers/usbcon/usb-bulk-and-interrupt-transfer)は High Speed で 512 バイト、SuperSpeed で 1,024 バイトである。
 

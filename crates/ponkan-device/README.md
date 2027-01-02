@@ -1,14 +1,14 @@
 # ponkan-device
 
-Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 x64 or Linux. The application handles reconnection after capture starts, frame pacing, gap filling, resampling, and streaming.
+Capture 2D video from both screens and stereo PCM directly from a Loopy new 3DS XL board (`N3DSXL` / `N3DSXL.2`) on Windows 11 or Linux. The application handles reconnection after capture starts, frame pacing, gap filling, resampling, and streaming.
 
-**Linux support is Experimental.** Capture, shutdown, and reconnection with a physical board remain untested on both x86_64 and Arm64 Linux. See the [changelog](https://github.com/niart120/ponkan-driver/blob/main/CHANGELOG.md) for test coverage by platform.
+**Windows Arm64 and Linux (x86_64 and Arm64) support are Experimental.** Capture, shutdown, and reconnection with a physical board remain untested on these targets. See the [changelog](https://github.com/niart120/ponkan-driver/blob/main/CHANGELOG.md) for test coverage by platform.
 
 ## Usage
 
 ```toml
 [dependencies]
-ponkan-device = "0.2"
+ponkan-device = "0.3"
 ```
 
 ```rust
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Before the first valid transfer, the capture worker discards up to two fragments of 1–518,399 bytes per connection. This does not restart the one-second wait in `read()`.
+Before the first valid transfer, the capture worker discards up to two fragments of 1–518,399 bytes per connection. On Windows, a zero-length first read also counts toward this limit. Subsequent zero-length reads return `Error::Packet`. Discarding fragments does not restart the one-second wait in `read()`.
 
 A `Frame` references internal buffers owned by `Device` until the next `read()`. Copy any data you need to keep. `Error::Packet` and `Error::WaitTimeout` keep the connection open for subsequent reads, while other errors stop the capture worker and require reconnecting. Use `DeviceInfo::serial()` to target a specific board and `clock_100ns()` to correlate timestamps on the same host.
 
@@ -56,7 +56,9 @@ While the same instance of `ponkan-device` is enumerating, connecting, capturing
 
 Initialization drains residual video before reading configuration data. During firmware selection, the worker sends read-only USB `GET_STATUS` requests through `FT_ControlTransfer`. A failed request or a response other than two bytes ends the initialization attempt.
 
-On Windows, if initialization fails with `FT_WritePipe` status 32 or `FT_Create` status 3, `connect()` retries once only if a uniquely identified board disappears and reappears. The retry must start within two seconds of cleanup. A failed retry preserves the original error. On Linux, initialization stops at the first failure.
+On Windows, `connect()` may reset the USB port once if the initial drain exceeds its deadline or D3XX reports a timeout on the first configuration read. The board may temporarily disappear from the USB device list even when the console is off. Repeated calls can trigger repeated resets.
+
+After a successful reset, `FT_WritePipe` status 32, or `FT_Create` status 3, the board must disappear and reappear with the same unique serial and product identity before initialization can retry. Only one retry is allowed per call, starting within two seconds of cleanup. A failed retry preserves the original error. On Linux, initialization stops at the first failure.
 
 `connect()` waits up to four seconds for the USB worker to report readiness after it starts. After `Error::Timeout("connect")`, both enumeration and connection attempts return `Error::Busy` until cleanup finishes. If the driver never returns, restarting the application may be necessary.
 
@@ -64,10 +66,14 @@ On Windows, if initialization fails with `FT_WritePipe` status 32 or `FT_Create`
 
 D3XX is loaded at runtime. You can build without it. Close other applications using the board and power on the 3DS before capturing.
 
-### Windows 11 x64
+### Windows 11 x64 and Arm64 (WinUSB)
 
-- Install the [FTDI D3XX x64 driver](https://ftdichip.com/drivers/d3xx-drivers/) version 1.3.0.10 or later (check the version in Device Manager).
-- Place an x64 `FTD3XX.dll` beside the executable or in Windows System32. The DLL must support overlapped reads and `FT_ControlTransfer`.
+Use the [FTDI WinUSB D3XX 1.4.0.6 package](https://ftdichip.com/drivers/d3xx-drivers/). For Arm64, target `aarch64-pc-windows-msvc`.
+
+1. Install the WinUSB driver from `WU_FTD3XX_Driver` for the board.
+2. Place `FTD3XXWU.dll` beside the executable. Choose the `x64` or `ARM64` folder under `WU_FTD3XXLib/Dynamic` to match the application.
+
+Both architectures load only `FTD3XXWU.dll` from the application directory or System32. If the board uses the WDF driver, switch it to WinUSB before calling `enumerate()` or `connect()`. The Rust crate does not install drivers.
 
 ### Linux with glibc (Experimental)
 

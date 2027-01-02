@@ -2,7 +2,7 @@
 
 機器別の予約は [ADR 0017](0017-device-exclusivity.md) でプロセス内の共通予約に変更した。
 
-採用。[同期読み取りの停止](../../investigations/read-timeout.md)では、入力に 200 ms を設定しても FT_ReadPipe が完了しなかった。滞留データの排出と二つの構成読み取りを非同期にする。連続取得の FT_ReadPipeEx、書き込み、接続成立後の終了手順は変えない。
+採用。[同期読み取りの停止](https://github.com/niart120/ponkan-driver/blob/56b292959de99db45948831686feb7eab4de89b9/investigations/read-timeout.md)では、入力に 200 ms を設定しても FT_ReadPipe が完了しなかった。滞留データの排出と二つの構成読み取りを非同期にする。連続取得の FT_ReadPipeEx、書き込み、接続成立後の終了手順は変えない。
 
 ## 転送の所有権
 
