@@ -1,6 +1,6 @@
 # 変更履歴
 
-## ponkan-device 0.3.0（未リリース）
+## ponkan-device 0.3.0
 
 **破壊的変更**　Windows 11 x64 の D3XX を [WinUSB 版 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) に統一した。Windows 11 Arm64（MSVC）も同じ方式で Experimental として追加した。Windows Arm64 の実機取得・終了・再接続は未検証。
 
@@ -25,7 +25,7 @@ WinUSB 版 D3XX 1.4.0.6 の x64・Arm64 DLL で `FT_ResetDevicePort` を含む�
 | 環境 | 検査範囲 |
 | --- | --- |
 | Windows 11 x64 | 自動テストと文書テストに合格。実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
-| Windows 11 Arm64 | テストと全サンプルをクロスビルド。実 DLL での未接続試験と実機試験は未実施 |
+| Windows 11 Arm64 | ネイティブ環境で自動テスト、全サンプルのビルド、DLL がない場合のエラー、D3XX を使わない探索を確認。実 DLL での未接続試験と実機試験は未実施 |
 
 リセット条件と期限判定の変更後、Windows 11 x64 と N3DSXL.2 で[実機回帰試験](docs/requirements.md#winusb-移行時の公開条件)に合格した。WinUSB ドライバー 1.4.0.1 と `FTD3XXWU.dll` 1.4.0.6 を使用した。
 
