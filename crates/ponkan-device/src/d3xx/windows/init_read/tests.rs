@@ -16,10 +16,14 @@ struct Fake {
     submit: Status,
     completion: Status,
     incomplete_until_abort: bool,
+    aborted: bool,
     abort_status: Status,
     release_status: Status,
     reset_safe: bool,
     config_timeout: Option<reset::ConfigTimeout>,
+    config_reads: usize,
+    expire_drain: Option<usize>,
+    drains: usize,
     empty: bool,
     stop_on_submit: Option<std::sync::Arc<AtomicBool>>,
     ready: bool,
@@ -61,6 +65,7 @@ unsafe extern "system" fn init(h: Handle, ov: *mut OVERLAPPED) -> Status {
     unsafe {
         let fake = &mut *h.cast::<Fake>();
         fake.calls.push("init");
+        fake.aborted = false;
         fake.event = CreateEventW(ptr::null(), 1, i32::from(fake.ready), ptr::null());
         (*ov).hEvent = fake.event;
         if fake.event.is_null() { 32 } else { 0 }
@@ -96,7 +101,7 @@ unsafe extern "system" fn result(
     // SAFETY: run owns the fake and result storage until this callback returns.
     unsafe {
         let fake = &mut *h.cast::<Fake>();
-        if fake.incomplete_until_abort && !fake.calls.contains(&"abort") {
+        if fake.incomplete_until_abort && !fake.aborted {
             // Bound the fake even if the implementation stops checking the deadline.
             if fake.calls.len() > 1024 {
                 return 32;
@@ -115,6 +120,7 @@ unsafe extern "system" fn abort(h: Handle, pipe: u8) -> Status {
     // SAFETY: the fake is live, and the pending case still owns its event.
     unsafe {
         let fake = &mut *h.cast::<Fake>();
+        fake.aborted = pipe == INPUT;
         fake.calls
             .push(if pipe == INPUT { "abort" } else { "wrong pipe" });
         if !fake.event.is_null() {
