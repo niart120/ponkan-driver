@@ -4,7 +4,7 @@
 
 ## 根拠
 
-[実機試験](../../investigations/initialization-recovery.md) で、FT_WritePipe 32 の直後に識別情報が空の使用中の行が一つ残り、次の列挙で一覧が空になった。初回に判定を打ち切ると復帰を見逃す。使用中の行だけでは他プロセスによる占有も考えられるため、これを消失の証拠には使わない。
+[実機試験](https://github.com/niart120/ponkan-driver/blob/56b292959de99db45948831686feb7eab4de89b9/investigations/initialization-recovery.md) で、FT_WritePipe 32 の直後に識別情報が空の使用中の行が一つ残り、次の列挙で一覧が空になった。初回に判定を打ち切ると復帰を見逃す。使用中の行だけでは他プロセスによる占有も考えられるため、これを消失の証拠には使わない。
 
 ## 決定
 
