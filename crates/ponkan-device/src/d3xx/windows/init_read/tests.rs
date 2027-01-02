@@ -19,7 +19,6 @@ struct Fake {
     aborted: bool,
     abort_status: Status,
     release_status: Status,
-    reset_safe: bool,
     config_timeout: Option<reset::ConfigTimeout>,
     config_reads: usize,
     expire_drain: Option<usize>,
@@ -38,12 +37,11 @@ impl Fake {
             stop: &stop,
             deadline: Instant::now() + DRAIN_LIMIT,
         };
-        self.run_with(drain.then_some(&context))
+        self.run_with(drain.then_some(&context)).map_err(Into::into)
     }
 
     fn api() -> InitRead {
         InitRead {
-            reset_safe: Cell::new(true),
             init,
             read,
             result,
@@ -51,12 +49,10 @@ impl Fake {
         }
     }
 
-    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> Result<usize> {
+    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> InitResult<usize> {
         let api = Self::api();
         // SAFETY: the callbacks below use this fake exclusively for this request.
-        let result = unsafe { api.run(ptr::from_mut(self).cast(), &mut [0; 16], drain, abort) };
-        self.reset_safe = api.reset_safe();
-        result
+        unsafe { api.run(ptr::from_mut(self).cast(), &mut [0; 16], drain, abort) }
     }
 }
 
@@ -181,13 +177,13 @@ fn late_wakeup_uses_the_first_deadline_and_stop_takes_priority() {
         let left = wait_interval(start + ms(748), deadline, Some(&drain)).unwrap();
         assert_eq!(left, ms(read_ms.min(750) - 748));
         assert!(matches!(
-            wait_interval(now, deadline, Some(&drain)),
+            wait_interval(now, deadline, Some(&drain)).map_err(Error::from),
             Err(Error::Timeout(name)) if name == expected
         ));
     }
     stop.store(true, Ordering::Release);
     assert!(matches!(
-        wait_interval(now, start + ms(749), Some(&drain)),
+        wait_interval(now, start + ms(749), Some(&drain)).map_err(Error::from),
         Err(Error::Stopped)
     ));
 }
@@ -195,21 +191,32 @@ fn late_wakeup_uses_the_first_deadline_and_stop_takes_priority() {
 #[test]
 fn forced_drain_keeps_timeout_but_rejects_unusable_handles() {
     let stop = AtomicBool::new(false);
-    for completion in [0, 19, 20, 1, 2, 3, 30, 32] {
+    for (completion, abort_status, release_status, can_reset) in [
+        (0, 0, 0, true),
+        (19, 0, 0, true),
+        (20, 0, 0, true),
+        (20, 32, 0, false),
+        (20, 0, 32, false),
+        (1, 0, 0, false),
+        (2, 0, 0, false),
+        (3, 0, 0, false),
+        (30, 0, 0, false),
+        (32, 0, 0, false),
+    ] {
         let mut fake = Fake {
             submit: PENDING,
             completion,
+            abort_status,
+            release_status,
             ..Fake::default()
         };
         let drain = Drain {
             stop: &stop,
             deadline: Instant::now() + Duration::from_millis(100),
         };
-        assert!(matches!(
-            fake.run_with(Some(&drain)),
-            Err(Error::Timeout("drain"))
-        ));
-        assert_eq!(fake.reset_safe, matches!(completion, 0 | 19 | 20));
+        let error = fake.run_with(Some(&drain)).unwrap_err();
+        assert_eq!(matches!(error, InitError::DrainTimeout), can_reset);
+        assert!(matches!(Error::from(error), Error::Timeout("drain")));
         assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
     }
 }
@@ -282,7 +289,7 @@ fn pending_drain_is_cancelled_and_reaped_on_stop_or_deadline() {
             stop: &stop,
             deadline: Instant::now() + Duration::from_millis(100),
         };
-        let result = fake.run_with(Some(&drain));
+        let result = fake.run_with(Some(&drain)).map_err(Error::from);
         if requested {
             assert!(matches!(result, Err(Error::Stopped)));
         } else {
@@ -339,7 +346,6 @@ fn host_timeout_reaps_before_release_even_if_abort_fails_or_completion_wins() {
             ..Fake::default()
         };
         assert!(matches!(fake.run(true), Err(Error::Timeout("FT_ReadPipe"))));
-        assert_eq!(fake.reset_safe, abort_status == 0);
         assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
     }
 }

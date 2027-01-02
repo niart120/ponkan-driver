@@ -20,8 +20,8 @@ use linux as platform;
 
 use crate::{DeviceInfo, Error, PRODUCTS, Result, VID, supported_product};
 use libloading::Library;
-use platform::StreamFlag;
 pub(super) use platform::{ALLOW_EMPTY_FIRST_READ, LIBRARY_NAME};
+use platform::{InitResult, StreamFlag};
 use ponkan_core::protocol::TRANSFER_BYTES;
 
 const INPUT: u8 = 0x82;
@@ -264,7 +264,7 @@ pub(super) struct Device<'a> {
 }
 
 impl Device<'_> {
-    fn initialize_spi(&self, stop: &AtomicBool) -> Result<()> {
+    fn initialize_spi(&self, stop: &AtomicBool) -> InitResult<()> {
         let check = || check_stop(stop);
         check()?;
         self.write(SPI_ON)?;
@@ -278,14 +278,15 @@ impl Device<'_> {
         self.write(&[0x90, 0x08, 0x03, 0x02, 0, 0, 0, 0])?;
         let mut config = [0; 16];
         if self.read_config(&mut config)? == 0 {
-            return Err(Error::InvalidResponse);
+            Err(Error::InvalidResponse)?;
         }
         check()?;
         self.write(&[0x80, 0x01, 0xab, 0])?;
-        self.write(SPI_OFF)
+        self.write(SPI_OFF)?;
+        Ok(())
     }
 
-    fn start_stream(&mut self, stop: &AtomicBool) -> Result<()> {
+    fn select_firmware(&self, stop: &AtomicBool) -> Result<()> {
         let check = || check_stop(stop);
         check()?;
         self.write(SPI_ON)?;
@@ -315,10 +316,7 @@ impl Device<'_> {
             self.write(SPI_OFF)?;
         }
 
-        check()?;
-        self.set_stream()?;
-        self.configured = true;
-        Ok(())
+        check()
     }
 
     // Recheck the *opened* device. Enumeration indices can change on unplug, and even a
@@ -358,12 +356,15 @@ impl Device<'_> {
         )
     }
 
-    fn set_stream(&self) -> Result<()> {
-        // SAFETY: handle is live, only INPUT is selected, and size is the 2D transfer length.
+    fn set_stream(&mut self) -> Result<()> {
         status(
+            // SAFETY: handle is live, only INPUT is selected, and size is the 2D transfer length.
             unsafe { (self.api.stream)(self.handle, 0, 0, INPUT, TRANSFER_BYTES as u32) },
             "FT_SetStreamPipe",
-        )
+        )?;
+        // Drop must abort input even if a later setup step fails.
+        self.configured = true;
+        Ok(())
     }
 }
 

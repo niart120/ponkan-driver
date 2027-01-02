@@ -23,6 +23,33 @@ pub(super) type Handles = super::HandleOps;
 type PipeIo =
     unsafe extern "system" fn(Handle, u8, *mut u8, u32, *mut u32, *mut OVERLAPPED) -> Status;
 
+// Only clean timeouts from the first SPI sequence can lead to a reset.
+#[derive(Debug)]
+pub(super) enum InitError {
+    DrainTimeout,
+    ConfigTimeout,
+    Other(Error),
+}
+
+pub(super) type InitResult<T> = std::result::Result<T, InitError>;
+pub(super) const DRAIN_TIMEOUT: InitError = InitError::DrainTimeout;
+
+impl From<Error> for InitError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<InitError> for Error {
+    fn from(error: InitError) -> Self {
+        match error {
+            InitError::DrainTimeout => Self::Timeout("drain"),
+            InitError::ConfigTimeout => Self::Timeout("D3XX bulk read"),
+            InitError::Other(error) => error,
+        }
+    }
+}
+
 pub(super) fn load_library() -> Result<Library> {
     // SAFETY: restrict the vendor DLL search to the executable directory and System32.
     unsafe {
@@ -77,16 +104,15 @@ impl Device<'_> {
         self.set_pipe_timeout(INPUT)?;
         self.set_pipe_timeout(OUTPUT)?;
         if let Err(error) = self.initialize_spi(stop) {
-            if self.api.io.init_read.reset_safe() {
-                reset.on_spi_error(&error, stop, || {
-                    // SAFETY: this worker exclusively owns the verified handle. All initial
-                    // reads have completed and released their requests. Only close follows.
-                    unsafe { (self.api.io.reset_port)(self.handle) == 0 }
-                });
-            }
-            return Err(error);
+            reset.on_spi_error(&error, stop, || {
+                // SAFETY: the worker owns the verified handle. All requests have
+                // completed and been released before a reset. Only close follows.
+                unsafe { (self.api.io.reset_port)(self.handle) == 0 }
+            });
+            return Err(error.into());
         }
-        self.start_stream(stop)?;
+        self.select_firmware(stop)?;
+        self.set_stream()?;
         self.set_pipe_timeout(INPUT)
     }
 

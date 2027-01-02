@@ -1,4 +1,5 @@
 //! ADR 0008, 0010, 0023: retry once after disappearance and unique reappearance.
+use super::InitError;
 use crate::d3xx::{Api, AtomicBool, Device, DeviceInfo, Duration, Entry, Error, Ordering, Result};
 use std::{ffi::CString, time::Instant};
 
@@ -93,12 +94,12 @@ pub(super) enum PortReset {
 impl PortReset {
     pub(super) fn on_spi_error(
         &mut self,
-        error: &Error,
+        error: &InitError,
         stop: &AtomicBool,
         reset: impl FnOnce() -> bool,
     ) {
         if matches!(self, Self::Allowed)
-            && matches!(error, Error::Timeout("drain" | "D3XX bulk read"))
+            && matches!(error, InitError::DrainTimeout | InitError::ConfigTimeout)
             && !stop.load(Ordering::Acquire)
         {
             *self = if reset() { Self::Sent } else { Self::Disabled };
@@ -294,7 +295,7 @@ mod tests {
 
     #[test]
     fn spi_timeouts_reset_then_retry_only_once() {
-        for (operation, succeeds) in [("drain", true), ("D3XX bulk read", false)] {
+        for succeeds in [true, false] {
             let stop = AtomicBool::new(false);
             let mut scans = [Inventory::default(), visible()].into_iter();
             let mut resets = 0;
@@ -309,12 +310,16 @@ mod tests {
                     if attempts == 2 && succeeds {
                         return Ok(());
                     }
-                    let error = Error::Timeout(if attempts == 1 { operation } else { "drain" });
+                    let error = if attempts == 1 && !succeeds {
+                        InitError::ConfigTimeout
+                    } else {
+                        InitError::DrainTimeout
+                    };
                     reset.on_spi_error(&error, &stop, || {
                         resets += 1;
                         true
                     });
-                    Err(error)
+                    Err(error.into())
                 },
             );
             assert_eq!((attempts, resets, scans.len()), (2, 1, 0));
@@ -338,12 +343,12 @@ mod tests {
                 || panic!("unexpected scan"),
                 |reset| {
                     stop.store(stopped, Ordering::Release);
-                    let error = Error::Timeout("drain");
+                    let error = InitError::DrainTimeout;
                     reset.on_spi_error(&error, &stop, || {
                         calls += 1;
                         false
                     });
-                    Err(error)
+                    Err(error.into())
                 },
             );
             assert!(matches!(result, Err(Error::Timeout("drain"))));
@@ -358,6 +363,8 @@ mod tests {
                 function: "FT_ControlTransfer",
                 code: 32,
             },
+            Error::Timeout("drain"),
+            Error::Timeout("D3XX bulk read"),
             Error::Timeout("FT_ControlTransfer"),
             Error::D3xx {
                 function: "D3XX bulk read",
@@ -383,11 +390,11 @@ mod tests {
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
                 |reset| {
-                    let error = error.take().unwrap();
+                    let error = InitError::Other(error.take().unwrap());
                     reset.on_spi_error(&error, &AtomicBool::new(false), || {
                         panic!("unexpected reset")
                     });
-                    Err(error)
+                    Err(error.into())
                 },
             );
             assert!(result.is_err());

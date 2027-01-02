@@ -12,6 +12,9 @@ pub(super) const WRITE: &str = "FT_WritePipeEx";
 type Bool = u32;
 pub(super) type StreamFlag = Bool;
 
+pub(super) type InitResult<T> = Result<T>;
+pub(super) const DRAIN_TIMEOUT: Error = Error::Timeout("drain");
+
 const FIFO: u8 = 0;
 const TIMEOUT_MS: u32 = 200;
 
@@ -120,7 +123,8 @@ impl Api {
         super::check_target(candidate, &available, serial_excluded)?;
         let mut device = self.open_checked(candidate, stop)?;
         device.initialize_spi(stop)?;
-        device.start_stream(stop)?;
+        device.select_firmware(stop)?;
+        device.set_stream()?;
         device.abort(INPUT)?;
         check_stop(stop)?;
         device.set_stream()?;
@@ -163,7 +167,7 @@ impl Device<'_> {
                     .deadline
                     .saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
-                    return Err(Error::Timeout("drain"));
+                    return Err(DRAIN_TIMEOUT);
                 }
                 remaining
                     .as_nanos()

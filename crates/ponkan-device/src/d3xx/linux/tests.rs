@@ -517,7 +517,6 @@ fn fifo_transfers_and_endpoint_cleanup() -> Result<()> {
     FAKE.with_borrow_mut(|f| f.received = 4);
     assert_eq!(device.read_config(&mut [0; 16])?, 4);
     device.set_stream()?;
-    device.configured = true;
     assert_eq!(device.read_transfer(&mut [0; 16])?, 4);
     FAKE.with_borrow_mut(|f| {
         assert_eq!(f.millis, 200);
