@@ -154,6 +154,19 @@ fn first_valid_transfer_ends_skipping_even_at_length_limits() -> Result<()> {
 }
 
 #[test]
+fn empty_first_read_uses_the_same_fragment_budget_only_on_windows() -> Result<()> {
+    let mut device = scripted(&[0, 0, 1, 2, VIDEO_BYTES, 0])?;
+    #[cfg(target_os = "linux")]
+    assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 0));
+    assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 0));
+    #[cfg(windows)]
+    assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 2));
+    device.read()?;
+    assert!(matches!(device.read(), Err(Error::Packet(e)) if e.actual == 0));
+    Ok(())
+}
+
+#[test]
 fn other_errors_are_never_swallowed_or_given_a_new_budget() -> Result<()> {
     let mut device = scripted(&[1, 0, MAX_VALID_BYTES + 1, 2, 3])?;
     for actual in [0, MAX_VALID_BYTES + 1, 3] {

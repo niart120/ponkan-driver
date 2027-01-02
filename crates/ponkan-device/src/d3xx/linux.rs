@@ -6,6 +6,8 @@ use super::{
 };
 
 pub(crate) const LIBRARY_NAME: &str = "libftd3xx.so";
+pub(crate) const ALLOW_EMPTY_FIRST_READ: bool = false;
+pub(super) const DRAIN_BEFORE_FIRMWARE_QUERY: bool = false;
 pub(super) const WRITE: &str = "FT_WritePipeEx";
 type Bool = u32;
 pub(super) type StreamFlag = Bool;
@@ -118,6 +120,9 @@ impl Api {
         super::check_target(candidate, &available, serial_excluded)?;
         let mut device = self.open_checked(candidate, stop)?;
         device.initialize(stop)?;
+        device.abort(INPUT)?;
+        check_stop(stop)?;
+        device.set_stream()?;
         device.set_read_timeout(TIMEOUT_MS)?;
         Ok(device)
     }

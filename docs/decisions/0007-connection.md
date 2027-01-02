@@ -3,6 +3,7 @@
 採用。接続ごとに一度だけ FT_Create し、取得スレッドが所有する Device の破棄時に FT_Close する。
 
 排出後の入力中断と排出の終了条件は [ADR 0012](0012-drain.md) で変更した。
+Windows の構成照会前の排出とストリーム長の設定手順は [ADR 0022](0022-winusb-capture-start.md) で変更した。
 
 [cc3dsfs の接続手順](https://github.com/Lorenzooone/cc3dsfs/blob/6c039255a32970ac77b16ae5d8ef52d44464ede5/source/CaptureDeviceSpecific/3DSCapture_FTD3/3dscapture_ftd3_shared.cpp#L225-L265)は滞留データの排出後に入力を中断して閉じ、開き直す。従来の実装では開き直した直後の入力を中断していた。同期排出が成功した時点でアプリケーションの未完了要求はなく、N3DSXL.2 では同じハンドルで構成照会と取得に進める。再オープンによる失敗箇所と、転送開始前の不要な中断を除く。機器の再認識そのものを防ぐ保証はない。
 

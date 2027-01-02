@@ -260,15 +260,18 @@ impl Pipe {
     fn receive(self, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
         self.ready.send(()).map_err(|_| Error::Stopped)?;
         // Capture can start partway through a frame. Reuse the same buffer until
-        // the first complete transfer or the two-fragment limit (ADR 0014).
+        // the first complete transfer or the two-fragment limit (ADR 0014, 0022).
         let mut remaining = 2;
+        let mut allow_empty = d3xx::ALLOW_EMPTY_FIRST_READ;
         for mut data in self.free {
             let len = loop {
                 if self.stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 let len = read(&mut data)?;
-                if remaining > 0 && (1..VIDEO_BYTES).contains(&len) {
+                let fragment = len < VIDEO_BYTES && (len != 0 || allow_empty);
+                allow_empty = false;
+                if remaining > 0 && fragment {
                     remaining -= 1;
                     continue;
                 }
@@ -349,7 +352,8 @@ impl Device {
 
     /// 次の転送を待ち、内部の再利用領域に復号する。
     /// 接続後、最初の有効な転送までに届く 1～518,399 バイトの転送を
-    /// 接続ごとに最大 2 件読み捨てる。完了キューの待機は読み捨てを含めて 1 秒。
+    /// 接続ごとに最大 2 件読み捨てる。Windows では先頭の 1 件がゼロ長ならその分も含める。
+    /// 完了キューの待機は読み捨てを含めて 1 秒。
     /// [Error::WaitTimeout] の場合は接続を維持したまま再度待てる。
     ///
     /// # Errors

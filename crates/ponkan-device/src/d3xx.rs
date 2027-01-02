@@ -20,8 +20,8 @@ use linux as platform;
 
 use crate::{DeviceInfo, Error, PRODUCTS, Result, VID, supported_product};
 use libloading::Library;
-pub(super) use platform::LIBRARY_NAME;
 use platform::StreamFlag;
+pub(super) use platform::{ALLOW_EMPTY_FIRST_READ, LIBRARY_NAME};
 use ponkan_core::protocol::TRANSFER_BYTES;
 
 const INPUT: u8 = 0x82;
@@ -289,6 +289,10 @@ impl Device<'_> {
         self.wait_for_firmware(stop)?;
         self.write(SPI_OFF)?;
         self.write(SPI_ON)?;
+        // WinUSB can still deliver video queued during the firmware switch (ADR 0022).
+        if platform::DRAIN_BEFORE_FIRMWARE_QUERY {
+            self.drain(stop, std::time::Instant::now())?;
+        }
         self.write(&[0x98, 0x05, 0x9f, 0])?;
         let length = self.read_config(&mut config)?;
         self.write(SPI_OFF)?;
@@ -309,9 +313,6 @@ impl Device<'_> {
         check()?;
         self.set_stream()?;
         self.configured = true;
-        self.abort(INPUT)?;
-        check()?;
-        self.set_stream()?;
         Ok(())
     }
 

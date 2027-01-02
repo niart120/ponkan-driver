@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Before the first valid transfer, the capture worker discards up to two fragments of 1–518,399 bytes per connection. This does not restart the one-second wait in `read()`.
+Before the first valid transfer, the capture worker discards up to two fragments of 1–518,399 bytes per connection. On Windows, a zero-length first read also counts toward this limit. Subsequent zero-length reads return `Error::Packet`. Discarding fragments does not restart the one-second wait in `read()`.
 
 A `Frame` references internal buffers owned by `Device` until the next `read()`. Copy any data you need to keep. `Error::Packet` and `Error::WaitTimeout` keep the connection open for subsequent reads, while other errors stop the capture worker and require reconnecting. Use `DeviceInfo::serial()` to target a specific board and `clock_100ns()` to correlate timestamps on the same host.
 

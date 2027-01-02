@@ -14,6 +14,8 @@ use std::ptr;
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 pub(crate) const LIBRARY_NAME: &str = "FTD3XXWU.dll";
+pub(crate) const ALLOW_EMPTY_FIRST_READ: bool = true;
+pub(super) const DRAIN_BEFORE_FIRMWARE_QUERY: bool = true;
 pub(super) const WRITE: &str = "FT_WritePipe";
 // FT_SetStreamPipe takes BOOLEAN, unlike the BOOL in FT_GetOverlappedResult.
 pub(super) type StreamFlag = u8;
