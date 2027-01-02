@@ -15,6 +15,7 @@ mod reset;
 struct Fake {
     submit: Status,
     completion: Status,
+    incomplete_until_abort: bool,
     abort_status: Status,
     release_status: Status,
     reset_safe: bool,
@@ -86,10 +87,24 @@ unsafe extern "system" fn read(
     }
 }
 
-unsafe extern "system" fn result(h: Handle, _: *mut OVERLAPPED, count: *mut u32, _: i32) -> Status {
+unsafe extern "system" fn result(
+    h: Handle,
+    _: *mut OVERLAPPED,
+    count: *mut u32,
+    wait: i32,
+) -> Status {
     // SAFETY: run owns the fake and result storage until this callback returns.
     unsafe {
         let fake = &mut *h.cast::<Fake>();
+        if fake.incomplete_until_abort && !fake.calls.contains(&"abort") {
+            // Bound the fake even if the implementation stops checking the deadline.
+            if fake.calls.len() > 1024 {
+                return 32;
+            }
+            fake.calls
+                .push(if wait == 0 { "poll" } else { "incomplete" });
+            return INCOMPLETE;
+        }
         fake.calls.push("result");
         *count = if fake.empty { 0 } else { 8 };
         fake.completion
@@ -118,6 +133,31 @@ unsafe extern "system" fn release(h: Handle, _: *mut OVERLAPPED) -> Status {
         fake.event = ptr::null_mut();
         fake.release_status
     }
+}
+
+#[test]
+fn incomplete_after_notification_preserves_deadline_before_driver_timeout() {
+    let mut fake = Fake {
+        submit: PENDING,
+        ready: true,
+        incomplete_until_abort: true,
+        completion: 19,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        fake.run(false),
+        Err(Error::Timeout("FT_ReadPipe"))
+    ));
+    assert!(
+        fake.calls
+            .starts_with(&["init", "submit", "incomplete", "poll"])
+    );
+    assert!(
+        fake.calls[3..fake.calls.len() - 3]
+            .iter()
+            .all(|&call| call == "poll")
+    );
+    assert!(fake.calls.ends_with(&["abort", "result", "release"]));
 }
 
 #[test]

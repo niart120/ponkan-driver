@@ -160,6 +160,7 @@ impl InitRead {
             }
             // An abort (even FT_OK) does not prove completion. Never unwind, return
             // or release any storage while Windows may still access it.
+            let mut poll = false;
             loop {
                 if forced.is_some()
                     // SAFETY: the event stays live even if cancellation failed.
@@ -168,11 +169,16 @@ impl InitRead {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     continue;
                 }
+                // After a spurious notification, poll without blocking past the deadline.
+                // Once cancelled we must wait for completion regardless of the deadline.
+                let blocking = i32::from(!poll || forced.is_some());
                 // SAFETY: same handle and stable request as submitted, writable count.
-                code = unsafe { (self.result)(handle, request, &raw mut count, 1) };
+                code = unsafe { (self.result)(handle, request, &raw mut count, blocking) };
                 if !matches!(code, PENDING | INCOMPLETE) {
                     break;
                 }
+                poll = true;
+                std::thread::sleep(Duration::from_millis(1));
                 if forced.is_none()
                     && let Err(error) = wait_interval(Instant::now(), deadline, drain)
                 {
@@ -180,7 +186,6 @@ impl InitRead {
                     // SAFETY: still pending, with all submission storage retained.
                     self.record_cleanup(unsafe { abort(handle, INPUT) });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
         // SAFETY: submission failed, completed immediately, or completion was confirmed.
