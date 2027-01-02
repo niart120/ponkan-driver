@@ -20,7 +20,7 @@ Windows の `connect()` は、最初の排出が期限を超えた場合や最�
 
 | 環境 | 検査範囲 |
 | --- | --- |
-| Windows 11 x64 | 自動テスト 57 件とドキュメントテスト 2 件に合格。WinUSB 版の実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
+| Windows 11 x64 | 自動テスト 59 件とドキュメントテスト 2 件に合格。WinUSB 版の実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
 | Windows 11 Arm64 | テストと全サンプルをクロスビルド。実 DLL での未接続試験は未実施。[Arm64 での自動テストと探索の実行](https://github.com/niart120/ponkan-driver/actions/runs/52713305211)は DLL 選択処理を削除する前の結果 |
 
 Windows 11 x64 と N3DSXL.2 で [WinUSB 移行時の実機試験](docs/requirements.md#winusb-移行時の公開条件)に合格した。3,600 件の連続取得、終了後の再接続、USB を挿したまま本体の電源を切って接続に失敗した後の電源 ON と再取得、取得中の抜線と挿し直し後の再取得を確認した。[自動復旧の実機試験](investigations/read-timeout.md#接続時の自動復旧を組み込んだ後の実機試験)を参照。

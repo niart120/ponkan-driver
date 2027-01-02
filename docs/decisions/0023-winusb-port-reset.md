@@ -2,6 +2,8 @@
 
 採用。[ADR 0008](0008-initialization-recovery.md) の再試行対象を広げる。公開 API と Linux の接続手順は変えない。
 
+二つの期限が近い場合の判定と強制中断後の完了結果の扱いは [ADR 0024](0024-winusb-reset-eligibility.md) に従う。
+
 ## 根拠
 
 N3DSXL.2 では本体の電源を入れ直しても D3XX の一覧に残ったまま、排出が終わらない場合と、最初の構成要求に応答しない場合がある。[実機比較](../../investigations/read-timeout.md#ft_resetdeviceport-による復旧の比較)では通常の再接続を繰り返しても失敗し、ポートリセット後に再取得できた。WinUSB 版 1.4.0.6 の x64・Arm64 DLL では FT_ResetDevicePort と FT_CycleDevicePort が同じ関数を指す。リセットは OS による USB の再認識を伴う。関数の成功だけでは再接続できると判断しない。

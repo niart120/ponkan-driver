@@ -67,25 +67,29 @@ impl Api {
         reset: &mut recovery::PortReset,
     ) -> Result<Device<'_>> {
         let mut device = self.open_checked(candidate, stop)?;
-        device.set_pipe_timeout(INPUT)?;
-        device.set_pipe_timeout(OUTPUT)?;
-        if let Err(error) = device.initialize_spi(stop) {
-            if self.io.init_read.cleanup_ok() {
-                reset.on_spi_error(&error, stop, || {
-                    // SAFETY: this worker exclusively owns the verified handle. All initial
-                    // reads have completed and released their requests. Only close follows.
-                    unsafe { (self.io.reset_port)(device.handle) == 0 }
-                });
-            }
-            return Err(error);
-        }
-        device.start_stream(stop)?;
-        device.set_pipe_timeout(INPUT)?;
+        device.initialize(stop, reset)?;
         Ok(device)
     }
 }
 
 impl Device<'_> {
+    fn initialize(&mut self, stop: &AtomicBool, reset: &mut recovery::PortReset) -> Result<()> {
+        self.set_pipe_timeout(INPUT)?;
+        self.set_pipe_timeout(OUTPUT)?;
+        if let Err(error) = self.initialize_spi(stop) {
+            if self.api.io.init_read.reset_safe() {
+                reset.on_spi_error(&error, stop, || {
+                    // SAFETY: this worker exclusively owns the verified handle. All initial
+                    // reads have completed and released their requests. Only close follows.
+                    unsafe { (self.api.io.reset_port)(self.handle) == 0 }
+                });
+            }
+            return Err(error);
+        }
+        self.start_stream(stop)?;
+        self.set_pipe_timeout(INPUT)
+    }
+
     fn set_pipe_timeout(&self, pipe: u8) -> Result<()> {
         const TIMEOUT_MS: u32 = 200;
         // SAFETY: handle is live, pipe is a fixed endpoint, timeout is nonzero.

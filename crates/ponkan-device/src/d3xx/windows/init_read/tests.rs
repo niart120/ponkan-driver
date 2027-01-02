@@ -9,13 +9,16 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, SetEvent},
 };
 
+mod reset;
+
 #[derive(Default)]
 struct Fake {
     submit: Status,
     completion: Status,
     abort_status: Status,
     release_status: Status,
-    cleanup_ok: bool,
+    reset_safe: bool,
+    config_timeout: Option<reset::ConfigTimeout>,
     empty: bool,
     stop_on_submit: Option<std::sync::Arc<AtomicBool>>,
     ready: bool,
@@ -33,17 +36,21 @@ impl Fake {
         self.run_with(drain.then_some(&context))
     }
 
-    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> Result<usize> {
-        let api = InitRead {
-            cleanup_ok: Cell::new(true),
+    fn api() -> InitRead {
+        InitRead {
+            reset_safe: Cell::new(true),
             init,
             read,
             result,
             release,
-        };
+        }
+    }
+
+    fn run_with(&mut self, drain: Option<&Drain<'_>>) -> Result<usize> {
+        let api = Self::api();
         // SAFETY: the callbacks below use this fake exclusively for this request.
         let result = unsafe { api.run(ptr::from_mut(self).cast(), &mut [0; 16], drain, abort) };
-        self.cleanup_ok = api.cleanup_ok();
+        self.reset_safe = api.reset_safe();
         result
     }
 }
@@ -114,21 +121,50 @@ unsafe extern "system" fn release(h: Handle, _: *mut OVERLAPPED) -> Status {
 }
 
 #[test]
-fn cleanup_failure_blocks_reset_without_replacing_the_config_timeout() {
-    for (abort_status, release_status) in [(0, 0), (32, 0), (0, 32)] {
+fn late_wakeup_uses_the_first_deadline_and_stop_takes_priority() {
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    let drain = Drain {
+        stop: &stop,
+        deadline: start + DRAIN_LIMIT,
+    };
+    let ms = Duration::from_millis;
+    let now = start + ms(752);
+    for (read_ms, expected) in [(749, "FT_ReadPipe"), (750, "drain"), (751, "drain")] {
+        let deadline = start + ms(read_ms);
+        let left = wait_interval(start + ms(748), deadline, Some(&drain)).unwrap();
+        assert_eq!(left, ms(read_ms.min(750) - 748));
+        assert!(matches!(
+            wait_interval(now, deadline, Some(&drain)),
+            Err(Error::Timeout(name)) if name == expected
+        ));
+    }
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        wait_interval(now, start + ms(749), Some(&drain)),
+        Err(Error::Stopped)
+    ));
+}
+
+#[test]
+fn forced_drain_keeps_timeout_but_rejects_unusable_handles() {
+    let stop = AtomicBool::new(false);
+    for completion in [0, 19, 20, 1, 2, 3, 30, 32] {
         let mut fake = Fake {
             submit: PENDING,
-            ready: true,
-            completion: 19,
-            abort_status,
-            release_status,
+            completion,
             ..Fake::default()
         };
+        let drain = Drain {
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_millis(100),
+        };
         assert!(matches!(
-            fake.run(false),
-            Err(Error::Timeout("D3XX bulk read"))
+            fake.run_with(Some(&drain)),
+            Err(Error::Timeout("drain"))
         ));
-        assert_eq!(fake.cleanup_ok, abort_status == 0 && release_status == 0);
+        assert_eq!(fake.reset_safe, matches!(completion, 0 | 19 | 20));
+        assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
     }
 }
 
@@ -257,7 +293,7 @@ fn host_timeout_reaps_before_release_even_if_abort_fails_or_completion_wins() {
             ..Fake::default()
         };
         assert!(matches!(fake.run(true), Err(Error::Timeout("FT_ReadPipe"))));
-        assert_eq!(fake.cleanup_ok, abort_status == 0);
+        assert_eq!(fake.reset_safe, abort_status == 0);
         assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
     }
 }

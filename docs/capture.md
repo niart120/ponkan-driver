@@ -64,7 +64,7 @@ Windows では [ADR 0022](decisions/0022-winusb-capture-start.md) に従い、�
 
 二つの構成読み取りでは [ADR 0011](decisions/0011-config-transfer.md) に従い、それぞれ 1,024 バイトを要求する。初回は 1～16 バイト、次は 4～16 バイトの応答を受け入れ、範囲外なら InvalidResponse を返す。
 
-Windows の排出と 2 回の構成読み取りは [ADR 0009](decisions/0009-initialization-timeout.md) に従い、FT_ReadPipe に OVERLAPPED を渡す。完了イベントを 500 ms 待っても通知がなければ入力を中断し、結果を回収して Timeout("FT_ReadPipe") を返す。この場合は排出でも続行しない。
+Windows の排出と 2 回の構成読み取りは [ADR 0009](decisions/0009-initialization-timeout.md) に従い、FT_ReadPipe に OVERLAPPED を渡す。個別の完了待ちは最長 500 ms とする。未完了のまま期限を過ぎたら入力を中断し、結果を回収する。[ADR 0024](decisions/0024-winusb-reset-eligibility.md) に従い、排出中は停止要求を優先し、排出期限が個別の期限より早いか同時なら Timeout("drain")、個別の期限が先なら Timeout("FT_ReadPipe") を返す。
 
 Linux は排出・構成読み取り・連続取得に FT_ReadPipeAsync、書き込みに同期 FT_WritePipeEx を使う。入力パイプのタイムアウトと書き込みの待機時間は 200 ms とし、排出中は残り時間に応じて短縮する。読み取りは一件ずつ発行し、[完了を回収して要求を解放する](decisions/0016-linux-session-and-read.md)。排出中の停止要求と期限は発行前と回収後に確認する。
 
@@ -77,7 +77,7 @@ Linux は接続時に選択した機器を再照合し、初期化を一度だ�
 Windows は初回に空でない一意のシリアルを確認済みの機器について、次のどちらかの条件で後始末の直後に再列挙する。
 
 - [ADR 0008](decisions/0008-initialization-recovery.md) の FT_WritePipe 32 または FT_Create 3 が発生した。この場合はポートを操作しない。
-- [ADR 0023](decisions/0023-winusb-port-reset.md) の最初の排出全体の期限切れ、または最初の構成読み取りでの FT_TIMEOUT が発生し、FT_ResetDevicePort が成功した。読み取りの完了回収と必要な中断・解放を終え、停止要求を確認してから、閉じる前のハンドルで一度だけ呼ぶ。本体電源 OFF でも USB の再認識が起こり得る。
+- [ADR 0023](decisions/0023-winusb-port-reset.md) の最初の排出全体の期限切れ、または最初の構成読み取りでの FT_TIMEOUT が発生し、FT_ResetDevicePort が成功した。読み取りの完了回収と必要な中断・解放を終え、停止要求を確認してから、閉じる前のハンドルで一度だけ呼ぶ。中断・解放に失敗した場合や、強制中断後の完了結果が FT_OK、FT_TIMEOUT、FT_OPERATION_ABORTED 以外の場合はリセットしない。本体電源 OFF でも USB の再認識が起こり得る。
 
 対象の消失を確認したら列挙終了から 50 ms ごとに再確認する。同じ VID/PID、製品名、シリアルの一台を確認できたら、後始末から 2 秒以内に一度だけ新しいハンドルで初期化する。両経路で再試行の上限を共有し、再初期化中はリセットしない。復旧に失敗したら最初のエラーを返す。接続全体の準備待ちが先に切れた場合は Timeout("connect") を返す。
 

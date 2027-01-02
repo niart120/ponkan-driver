@@ -1,7 +1,8 @@
 //! 初期化中だけ OVERLAPPED を使う。完了の確認まで取得スレッドがすべての領域を保持する。
 use super::PipeIo;
 use crate::d3xx::{
-    Device, Duration, Error, Handle, INPUT, Library, Result, Status, initial::Drain, status,
+    Device, Duration, Error, Handle, INPUT, Library, Result, Status, check_stop, initial::Drain,
+    status,
 };
 use std::{cell::Cell, time::Instant};
 use windows_sys::Win32::{
@@ -18,22 +19,37 @@ const INCOMPLETE: Status = 25;
 const WAIT_MS: u32 = 500;
 const STOP_CHECK: Duration = Duration::from_millis(50);
 
-// SAFETY: event belongs to the outstanding request and stays live throughout.
-unsafe fn wait(event: Handle, drain: Option<&Drain<'_>>) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(WAIT_MS.into());
-    loop {
-        let mut until = deadline;
-        if let Some(drain) = drain {
-            drain.check()?;
-            until = until.min(drain.deadline).min(Instant::now() + STOP_CHECK);
+// A late wakeup can miss both deadlines. The earlier deadline determines
+// whether this is a recoverable drain timeout (ADR 0012, 0023).
+fn wait_interval(
+    now: Instant,
+    read_deadline: Instant,
+    drain: Option<&Drain<'_>>,
+) -> Result<Duration> {
+    let mut until = read_deadline;
+    if let Some(drain) = drain {
+        check_stop(drain.stop)?;
+        if drain.deadline <= read_deadline && now >= drain.deadline {
+            return Err(Error::Timeout("drain"));
         }
-        let left = until.saturating_duration_since(Instant::now());
+        until = until.min(drain.deadline).min(now + STOP_CHECK);
+    }
+    if now >= read_deadline {
+        return Err(Error::Timeout("FT_ReadPipe"));
+    }
+    Ok(until.saturating_duration_since(now))
+}
+
+// SAFETY: event belongs to the outstanding request and stays live throughout.
+unsafe fn wait(event: Handle, deadline: Instant, drain: Option<&Drain<'_>>) -> Result<()> {
+    loop {
+        let left = wait_interval(Instant::now(), deadline, drain)?;
         // Round up to the next millisecond. The wait never exceeds WAIT_MS.
         let ms = left.as_nanos().div_ceil(1_000_000) as u32;
         // SAFETY: the caller retains the initialized OVERLAPPED and event.
         match unsafe { WaitForSingleObject(event, ms) } {
             WAIT_OBJECT_0 => return Ok(()),
-            WAIT_TIMEOUT if Instant::now() < deadline => continue,
+            WAIT_TIMEOUT => continue,
             _ => return Err(Error::Timeout("FT_ReadPipe")),
         }
     }
@@ -42,9 +58,9 @@ unsafe fn wait(event: Handle, drain: Option<&Drain<'_>>) -> Result<()> {
 type EventOp = unsafe extern "system" fn(Handle, *mut OVERLAPPED) -> Status;
 
 pub(super) struct InitRead {
-    // One Api per connect. Preserve the primary error even when cleanup fails,
-    // but never reset a port after such a failure.
-    cleanup_ok: Cell<bool>,
+    // One Api per connect. Cleanup or completion failures can rule out a
+    // reset even when the primary error returned to the caller is a timeout.
+    reset_safe: Cell<bool>,
     init: EventOp,
     release: EventOp,
     read: PipeIo,
@@ -69,13 +85,13 @@ impl Device<'_> {
 }
 
 impl InitRead {
-    pub(super) fn cleanup_ok(&self) -> bool {
-        self.cleanup_ok.get()
+    pub(super) fn reset_safe(&self) -> bool {
+        self.reset_safe.get()
     }
 
     fn record_cleanup(&self, code: Status) -> Status {
         if code != 0 {
-            self.cleanup_ok.set(false);
+            self.reset_safe.set(false);
         }
         code
     }
@@ -85,7 +101,7 @@ impl InitRead {
         // This table is private to the Api that retains the loaded D3XX module.
         unsafe {
             Ok(Self {
-                cleanup_ok: Cell::new(true),
+                reset_safe: Cell::new(true),
                 init: *dll
                     .get(b"FT_InitializeOverlapped\0")
                     .map_err(Error::Library)?,
@@ -135,8 +151,9 @@ impl InitRead {
         };
         let mut forced = None;
         if matches!(code, PENDING | INCOMPLETE) {
+            let deadline = Instant::now() + Duration::from_millis(WAIT_MS.into());
             // SAFETY: D3XX owns this event until FT_ReleaseOverlapped below.
-            forced = unsafe { wait(event, drain) }.err();
+            forced = unsafe { wait(event, deadline, drain) }.err();
             if forced.is_some() {
                 // SAFETY: the request stays live across cancellation on its own endpoint.
                 self.record_cleanup(unsafe { abort(handle, INPUT) });
@@ -157,8 +174,7 @@ impl InitRead {
                     break;
                 }
                 if forced.is_none()
-                    && let Some(drain) = drain
-                    && let Err(error) = drain.check()
+                    && let Err(error) = wait_interval(Instant::now(), deadline, drain)
                 {
                     forced = Some(error);
                     // SAFETY: still pending, with all submission storage retained.
@@ -173,6 +189,11 @@ impl InitRead {
             "FT_ReleaseOverlapped",
         );
         if let Some(error) = forced {
+            // Completion may win the cancellation race. Only FT_OK, FT_TIMEOUT
+            // and FT_OPERATION_ABORTED are expected on a still usable handle.
+            if !matches!(code, 0 | 19 | 20) {
+                self.reset_safe.set(false);
+            }
             return Err(error);
         }
         let read = status(code, "D3XX bulk read");
