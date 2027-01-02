@@ -119,7 +119,8 @@ impl Api {
             self.scan(|_, entry| serial_excluded |= entry.serial == candidate.serial())?;
         super::check_target(candidate, &available, serial_excluded)?;
         let mut device = self.open_checked(candidate, stop)?;
-        device.initialize(stop)?;
+        device.initialize_spi(stop)?;
+        device.start_stream(stop)?;
         device.abort(INPUT)?;
         check_stop(stop)?;
         device.set_stream()?;

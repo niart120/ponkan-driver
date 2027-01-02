@@ -56,7 +56,9 @@ While the same instance of `ponkan-device` is enumerating, connecting, capturing
 
 Initialization drains residual video before reading configuration data. During firmware selection, the worker sends read-only USB `GET_STATUS` requests through `FT_ControlTransfer`. A failed request or a response other than two bytes ends the initialization attempt.
 
-On Windows, if initialization fails with `FT_WritePipe` status 32 or `FT_Create` status 3, `connect()` retries once only if a uniquely identified board disappears and reappears. The retry must start within two seconds of cleanup. A failed retry preserves the original error. On Linux, initialization stops at the first failure.
+On Windows, `connect()` may reset the USB port once if the initial drain exceeds its deadline or D3XX reports a timeout on the first configuration read. The board may temporarily disappear from the USB device list even when the console is off. Repeated calls can trigger repeated resets.
+
+After a successful reset, `FT_WritePipe` status 32, or `FT_Create` status 3, the board must disappear and reappear with the same unique serial and product identity before initialization can retry. Only one retry is allowed per call, starting within two seconds of cleanup. A failed retry preserves the original error. On Linux, initialization stops at the first failure.
 
 `connect()` waits up to four seconds for the USB worker to report readiness after it starts. After `Error::Timeout("connect")`, both enumeration and connection attempts return `Error::Busy` until cleanup finishes. If the driver never returns, restarting the application may be necessary.
 

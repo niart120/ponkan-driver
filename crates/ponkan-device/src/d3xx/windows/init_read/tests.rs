@@ -14,6 +14,8 @@ struct Fake {
     submit: Status,
     completion: Status,
     abort_status: Status,
+    release_status: Status,
+    cleanup_ok: bool,
     empty: bool,
     stop_on_submit: Option<std::sync::Arc<AtomicBool>>,
     ready: bool,
@@ -33,13 +35,16 @@ impl Fake {
 
     fn run_with(&mut self, drain: Option<&Drain<'_>>) -> Result<usize> {
         let api = InitRead {
+            cleanup_ok: Cell::new(true),
             init,
             read,
             result,
             release,
         };
         // SAFETY: the callbacks below use this fake exclusively for this request.
-        unsafe { api.run(ptr::from_mut(self).cast(), &mut [0; 16], drain, abort) }
+        let result = unsafe { api.run(ptr::from_mut(self).cast(), &mut [0; 16], drain, abort) };
+        self.cleanup_ok = api.cleanup_ok();
+        result
     }
 }
 
@@ -104,8 +109,27 @@ unsafe extern "system" fn release(h: Handle, _: *mut OVERLAPPED) -> Status {
         fake.calls.push("release");
         CloseHandle(fake.event);
         fake.event = ptr::null_mut();
+        fake.release_status
     }
-    0
+}
+
+#[test]
+fn cleanup_failure_blocks_reset_without_replacing_the_config_timeout() {
+    for (abort_status, release_status) in [(0, 0), (32, 0), (0, 32)] {
+        let mut fake = Fake {
+            submit: PENDING,
+            ready: true,
+            completion: 19,
+            abort_status,
+            release_status,
+            ..Fake::default()
+        };
+        assert!(matches!(
+            fake.run(false),
+            Err(Error::Timeout("D3XX bulk read"))
+        ));
+        assert_eq!(fake.cleanup_ok, abort_status == 0 && release_status == 0);
+    }
 }
 
 #[test]
@@ -233,6 +257,7 @@ fn host_timeout_reaps_before_release_even_if_abort_fails_or_completion_wins() {
             ..Fake::default()
         };
         assert!(matches!(fake.run(true), Err(Error::Timeout("FT_ReadPipe"))));
+        assert_eq!(fake.cleanup_ok, abort_status == 0);
         assert_eq!(fake.calls, ["init", "submit", "abort", "result", "release"]);
     }
 }

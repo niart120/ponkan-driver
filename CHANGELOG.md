@@ -2,7 +2,7 @@
 
 ## ponkan-device 0.3.0（未リリース）
 
-**破壊的変更**　Windows 11 x64 の D3XX を [WinUSB 版 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) に統一した。Windows 11 Arm64（MSVC）も同じ方式で Experimental として追加した。Windows Arm64 の実機取得・終了・再接続は未検証。[x64 の実機試験](docs/requirements.md#winusb-移行時の公開条件)に合格するまで公開しない。
+**破壊的変更**　Windows 11 x64 の D3XX を [WinUSB 版 1.4.0.6](https://ftdichip.com/drivers/d3xx-drivers/) に統一した。Windows 11 Arm64（MSVC）も同じ方式で Experimental として追加した。Windows Arm64 の実機取得・終了・再接続は未検証。
 
 ### 0.2 系からの移行
 
@@ -12,16 +12,18 @@ Windows ではボードに `WU_FTD3XX_Driver` の WinUSB ドライバーを適�
 
 ### 検証範囲
 
-Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイトの `BOOLEAN` に合わせた。WinUSB 1.4.0.6 の x64・Arm64 DLL は必須の 16 関数をすべて公開している。
+Windows の `FT_SetStreamPipe` のフラグを公式ヘッダーの 1 バイトの `BOOLEAN` に合わせた。WinUSB 1.4.0.6 の x64・Arm64 DLL は `FT_ResetDevicePort` を含む必須の 17 関数をすべて公開している。
 
 Windows でファームウェア選択後の構成応答に映像断片が混入し、接続が `Error::InvalidResponse` で失敗する問題を修正した。取得開始時に読み捨てる最大 2 件の断片には、Windows に限り最初の読み取りがゼロ長の場合も含める。
 
+Windows の `connect()` は、最初の排出が期限を超えた場合や最初の構成読み取りで D3XX がタイムアウトを返した場合に、[対象の USB ポートをリセット](docs/decisions/0023-winusb-port-reset.md)することがある。本体の電源が切れていても USB の再認識が起こり得る。既存の一時消失からの復旧も含めて、再初期化は 1 回の接続につき最大 1 回とする。
+
 | 環境 | 検査範囲 |
 | --- | --- |
-| Windows 11 x64 | 自動テスト 54 件とドキュメントテスト 2 件に合格。WinUSB 版の実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
+| Windows 11 x64 | 自動テスト 57 件とドキュメントテスト 2 件に合格。WinUSB 版の実 DLL で未接続時の空の列挙、接続失敗、再列挙を確認。旧 DLL が同居しても同じ結果となり、旧 DLL だけの場合は `Error::Library` を確認 |
 | Windows 11 Arm64 | テストと全サンプルをクロスビルド。実 DLL での未接続試験は未実施。[Arm64 での自動テストと探索の実行](https://github.com/niart120/ponkan-driver/actions/runs/52713305211)は DLL 選択処理を削除する前の結果 |
 
-Windows 11 x64 と N3DSXL.2 で、3,600 件の連続取得、終了後の再接続、取得中の抜線と挿し直し後の再取得を確認した。**電源 OFF から ON に戻した後の再接続は 2 回とも失敗し、公開条件は未達。** 単発取得直後の再接続でも排出がタイムアウトした例がある。[実機試験と復旧の記録](investigations/read-timeout.md#winusb-移行時の実機試験)を参照。
+Windows 11 x64 と N3DSXL.2 で [WinUSB 移行時の実機試験](docs/requirements.md#winusb-移行時の公開条件)に合格した。3,600 件の連続取得、終了後の再接続、USB を挿したまま本体の電源を切って接続に失敗した後の電源 ON と再取得、取得中の抜線と挿し直し後の再取得を確認した。[自動復旧の実機試験](investigations/read-timeout.md#接続時の自動復旧を組み込んだ後の実機試験)を参照。
 
 ## ponkan-device 0.2.0
 

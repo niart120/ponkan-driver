@@ -3,7 +3,7 @@ use super::PipeIo;
 use crate::d3xx::{
     Device, Duration, Error, Handle, INPUT, Library, Result, Status, initial::Drain, status,
 };
-use std::time::Instant;
+use std::{cell::Cell, time::Instant};
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
@@ -42,6 +42,9 @@ unsafe fn wait(event: Handle, drain: Option<&Drain<'_>>) -> Result<()> {
 type EventOp = unsafe extern "system" fn(Handle, *mut OVERLAPPED) -> Status;
 
 pub(super) struct InitRead {
+    // One Api per connect. Preserve the primary error even when cleanup fails,
+    // but never reset a port after such a failure.
+    cleanup_ok: Cell<bool>,
     init: EventOp,
     release: EventOp,
     read: PipeIo,
@@ -66,11 +69,23 @@ impl Device<'_> {
 }
 
 impl InitRead {
+    pub(super) fn cleanup_ok(&self) -> bool {
+        self.cleanup_ok.get()
+    }
+
+    fn record_cleanup(&self, code: Status) -> Status {
+        if code != 0 {
+            self.cleanup_ok.set(false);
+        }
+        code
+    }
+
     pub(super) fn load(dll: &Library) -> Result<Self> {
         // SAFETY: Windows ftd3xx.h uses WINAPI, DWORD counts and a Windows OVERLAPPED.
         // This table is private to the Api that retains the loaded D3XX module.
         unsafe {
             Ok(Self {
+                cleanup_ok: Cell::new(true),
                 init: *dll
                     .get(b"FT_InitializeOverlapped\0")
                     .map_err(Error::Library)?,
@@ -102,7 +117,7 @@ impl InitRead {
             && let Err(error) = drain.check()
         {
             // SAFETY: initialized successfully, no request submitted yet.
-            unsafe { (self.release)(handle, request) };
+            self.record_cleanup(unsafe { (self.release)(handle, request) });
             return Err(error);
         }
         let event = ov.hEvent;
@@ -124,7 +139,7 @@ impl InitRead {
             forced = unsafe { wait(event, drain) }.err();
             if forced.is_some() {
                 // SAFETY: the request stays live across cancellation on its own endpoint.
-                unsafe { abort(handle, INPUT) };
+                self.record_cleanup(unsafe { abort(handle, INPUT) });
             }
             // An abort (even FT_OK) does not prove completion. Never unwind, return
             // or release any storage while Windows may still access it.
@@ -147,14 +162,14 @@ impl InitRead {
                 {
                     forced = Some(error);
                     // SAFETY: still pending, with all submission storage retained.
-                    unsafe { abort(handle, INPUT) };
+                    self.record_cleanup(unsafe { abort(handle, INPUT) });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
         // SAFETY: submission failed, completed immediately, or completion was confirmed.
         let release = status(
-            unsafe { (self.release)(handle, request) },
+            self.record_cleanup(unsafe { (self.release)(handle, request) }),
             "FT_ReleaseOverlapped",
         );
         if let Some(error) = forced {
@@ -164,7 +179,10 @@ impl InitRead {
         let empty = drain.is_some() && (code == 19 || (code == 0 && count == 0));
         if read.is_err() || empty {
             // SAFETY: the owner still holds the same input pipe.
-            let cleanup = status(unsafe { abort(handle, INPUT) }, "FT_AbortPipe");
+            let cleanup = status(
+                self.record_cleanup(unsafe { abort(handle, INPUT) }),
+                "FT_AbortPipe",
+            );
             if !empty {
                 read?;
             }

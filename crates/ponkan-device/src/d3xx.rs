@@ -264,7 +264,7 @@ pub(super) struct Device<'a> {
 }
 
 impl Device<'_> {
-    fn initialize(&mut self, stop: &AtomicBool) -> Result<()> {
+    fn initialize_spi(&self, stop: &AtomicBool) -> Result<()> {
         let check = || check_stop(stop);
         check()?;
         self.write(SPI_ON)?;
@@ -282,8 +282,12 @@ impl Device<'_> {
         }
         check()?;
         self.write(&[0x80, 0x01, 0xab, 0])?;
-        self.write(SPI_OFF)?;
+        self.write(SPI_OFF)
+    }
 
+    fn start_stream(&mut self, stop: &AtomicBool) -> Result<()> {
+        let check = || check_stop(stop);
+        check()?;
         self.write(SPI_ON)?;
         self.write(&[0x43, 0, 0, 0])?;
         self.wait_for_firmware(stop)?;
@@ -294,6 +298,7 @@ impl Device<'_> {
             self.drain(stop, std::time::Instant::now())?;
         }
         self.write(&[0x98, 0x05, 0x9f, 0])?;
+        let mut config = [0; 16];
         let length = self.read_config(&mut config)?;
         self.write(SPI_OFF)?;
         if length < 4 {

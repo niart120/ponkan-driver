@@ -1,4 +1,4 @@
-//! ADR 0008 and 0010: require disappearance and unique reappearance before a second open.
+//! ADR 0008, 0010, 0023: retry once after disappearance and unique reappearance.
 use crate::d3xx::{Api, AtomicBool, Device, DeviceInfo, Duration, Entry, Error, Ordering, Result};
 use std::{ffi::CString, time::Instant};
 
@@ -17,7 +17,7 @@ impl Api {
             self.inventory()?,
             stop,
             || self.inventory(),
-            || self.open_initialized(candidate, stop),
+            |reset| self.open_initialized(candidate, stop, reset),
         )
     }
 
@@ -84,6 +84,28 @@ impl Inventory {
     }
 }
 
+pub(super) enum PortReset {
+    Disabled,
+    Allowed,
+    Sent,
+}
+
+impl PortReset {
+    pub(super) fn on_spi_error(
+        &mut self,
+        error: &Error,
+        stop: &AtomicBool,
+        reset: impl FnOnce() -> bool,
+    ) {
+        if matches!(self, Self::Allowed)
+            && matches!(error, Error::Timeout("drain" | "D3XX bulk read"))
+            && !stop.load(Ordering::Acquire)
+        {
+            *self = if reset() { Self::Sent } else { Self::Disabled };
+        }
+    }
+}
+
 // These statuses only warrant checking for disappearance. Neither proves a disconnect.
 fn should_check_removal(error: &Error) -> bool {
     matches!(
@@ -103,22 +125,25 @@ fn connect<T>(
     initial: Inventory,
     stop: &AtomicBool,
     mut scan: impl FnMut() -> Result<Inventory>,
-    mut initialize: impl FnMut() -> Result<T>,
+    mut initialize: impl FnMut(&mut PortReset) -> Result<T>,
 ) -> Result<T> {
     crate::d3xx::check_target(
         target,
         &initial.available,
         initial.excluded.contains(&target.serial),
     )?;
+    let unique = initial.presence(target) == Presence::Unique;
+    let mut reset = if unique {
+        PortReset::Allowed
+    } else {
+        PortReset::Disabled
+    };
     // initialize owns the first handle. Its Drop finishes before the window starts.
-    let first = match initialize() {
-        Err(e) if should_check_removal(&e) => e,
+    let first = match initialize(&mut reset) {
+        Err(e) if unique && (matches!(reset, PortReset::Sent) || should_check_removal(&e)) => e,
         result => return result,
     };
     let start = Instant::now();
-    if initial.presence(target) != Presence::Unique {
-        return Err(first);
-    }
     let remaining = || {
         if stop.load(Ordering::Acquire) {
             Duration::ZERO
@@ -134,7 +159,7 @@ fn connect<T>(
     {
         return Err(first);
     }
-    initialize().map_err(|_| first)
+    initialize(&mut PortReset::Disabled).map_err(|_| first)
 }
 
 fn reappeared(
@@ -259,11 +284,70 @@ mod tests {
                 visible(),
                 &AtomicBool::new(false),
                 || Ok(scans.next().unwrap()),
-                || attempts.next().unwrap(),
+                |_| attempts.next().unwrap(),
             );
             assert_eq!(result.unwrap(), 42);
             assert_eq!(attempts.len(), 0);
             assert_eq!(scans.len(), 0);
+        }
+    }
+
+    #[test]
+    fn spi_timeouts_reset_then_retry_only_once() {
+        for (operation, succeeds) in [("drain", true), ("D3XX bulk read", false)] {
+            let stop = AtomicBool::new(false);
+            let mut scans = [Inventory::default(), visible()].into_iter();
+            let mut resets = 0;
+            let mut attempts = 0;
+            let result = connect(
+                &board("one"),
+                visible(),
+                &stop,
+                || Ok(scans.next().unwrap()),
+                |reset| {
+                    attempts += 1;
+                    if attempts == 2 && succeeds {
+                        return Ok(());
+                    }
+                    let error = Error::Timeout(if attempts == 1 { operation } else { "drain" });
+                    reset.on_spi_error(&error, &stop, || {
+                        resets += 1;
+                        true
+                    });
+                    Err(error)
+                },
+            );
+            assert_eq!((attempts, resets, scans.len()), (2, 1, 0));
+            if succeeds {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Timeout("D3XX bulk read"))));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_reset_or_stop_keeps_timeout_without_polling() {
+        for stopped in [false, true] {
+            let stop = AtomicBool::new(false);
+            let mut calls = 0;
+            let result: Result<()> = connect(
+                &board("one"),
+                visible(),
+                &stop,
+                || panic!("unexpected scan"),
+                |reset| {
+                    stop.store(stopped, Ordering::Release);
+                    let error = Error::Timeout("drain");
+                    reset.on_spi_error(&error, &stop, || {
+                        calls += 1;
+                        false
+                    });
+                    Err(error)
+                },
+            );
+            assert!(matches!(result, Err(Error::Timeout("drain"))));
+            assert_eq!(calls, usize::from(!stopped));
         }
     }
 
@@ -288,6 +372,7 @@ mod tests {
                 code: 3,
             },
             Error::Timeout("FT_ReadPipe"),
+            Error::Timeout("FT_WritePipe"),
             Error::Disconnected,
             Error::InvalidResponse,
         ] {
@@ -297,7 +382,13 @@ mod tests {
                 visible(),
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
-                || Err(error.take().unwrap()),
+                |reset| {
+                    let error = error.take().unwrap();
+                    reset.on_spi_error(&error, &AtomicBool::new(false), || {
+                        panic!("unexpected reset")
+                    });
+                    Err(error)
+                },
             );
             assert!(result.is_err());
         }
@@ -314,7 +405,10 @@ mod tests {
                 initial,
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
-                || Err(write_error()),
+                |reset| {
+                    assert!(matches!(reset, PortReset::Disabled));
+                    Err(write_error())
+                },
             );
             assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
         }
@@ -332,7 +426,7 @@ mod tests {
                 initial,
                 &AtomicBool::new(false),
                 || panic!("unexpected scan"),
-                || panic!("unexpected open"),
+                |_| panic!("unexpected open"),
             );
             assert!(matches!(result, Err(Error::Disconnected)));
         }
@@ -368,7 +462,7 @@ mod tests {
                 visible(),
                 &AtomicBool::new(false),
                 || scan.take().unwrap(),
-                || Err(error.take().unwrap()),
+                |_| Err(error.take().unwrap()),
             );
             assert!(matches!(
                 result,
@@ -398,7 +492,7 @@ mod tests {
                 stop.store(true, Ordering::Release);
                 Ok(visible())
             },
-            || Err(first.take().unwrap()),
+            |_| Err(first.take().unwrap()),
         );
         assert!(matches!(result, Err(Error::D3xx { code: 32, .. })));
         assert_eq!(scans, 2);
@@ -420,7 +514,12 @@ mod tests {
             visible(),
             &AtomicBool::new(false),
             || Ok(scans.next().unwrap()),
-            || Err(errors.next().unwrap()),
+            |reset| {
+                if errors.len() == 1 {
+                    assert!(matches!(reset, PortReset::Disabled));
+                }
+                Err(errors.next().unwrap())
+            },
         );
         assert_eq!(errors.len(), 0);
         assert!(matches!(

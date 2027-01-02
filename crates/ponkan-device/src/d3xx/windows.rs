@@ -37,6 +37,7 @@ pub(super) fn load_library() -> Result<Library> {
 
 pub(super) struct Io {
     timeout: unsafe extern "system" fn(Handle, u8, u32) -> Status,
+    reset_port: unsafe extern "system" fn(Handle) -> Status,
     init_read: InitRead,
     read_ex: PipeIo,
     write: PipeIo,
@@ -49,6 +50,7 @@ impl Io {
         unsafe {
             Ok(Self {
                 timeout: *dll.get(b"FT_SetPipeTimeout\0").map_err(Error::Library)?,
+                reset_port: *dll.get(b"FT_ResetDevicePort\0").map_err(Error::Library)?,
                 init_read: InitRead::load(dll)?,
                 read_ex: *dll.get(b"FT_ReadPipeEx\0").map_err(Error::Library)?,
                 write: *dll.get(b"FT_WritePipe\0").map_err(Error::Library)?,
@@ -58,11 +60,26 @@ impl Io {
 }
 
 impl Api {
-    fn open_initialized(&self, candidate: &DeviceInfo, stop: &AtomicBool) -> Result<Device<'_>> {
+    fn open_initialized(
+        &self,
+        candidate: &DeviceInfo,
+        stop: &AtomicBool,
+        reset: &mut recovery::PortReset,
+    ) -> Result<Device<'_>> {
         let mut device = self.open_checked(candidate, stop)?;
         device.set_pipe_timeout(INPUT)?;
         device.set_pipe_timeout(OUTPUT)?;
-        device.initialize(stop)?;
+        if let Err(error) = device.initialize_spi(stop) {
+            if self.io.init_read.cleanup_ok() {
+                reset.on_spi_error(&error, stop, || {
+                    // SAFETY: this worker exclusively owns the verified handle. All initial
+                    // reads have completed and released their requests. Only close follows.
+                    unsafe { (self.io.reset_port)(device.handle) == 0 }
+                });
+            }
+            return Err(error);
+        }
+        device.start_stream(stop)?;
         device.set_pipe_timeout(INPUT)?;
         Ok(device)
     }
